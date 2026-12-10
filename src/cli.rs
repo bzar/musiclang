@@ -2,6 +2,12 @@
 //!
 //! The compilers themselves are sans-io and live in [`crate::mul_mil`] and
 //! [`crate::mil_midi`]; this module owns all file/stdio access.
+//!
+//! The compile job is fully explicit (plan.md decisions): `--to-mil` is
+//! MUL -> MIL, `--from-mil` is MIL -> MIDI, no switches is MUL -> MIDI,
+//! and both switches together is an error. File extensions are not
+//! inspected. Default output names append the output extension to the
+//! input name (`song.mul` -> `song.mul.mid`); stdin compiles to stdout.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -16,23 +22,20 @@ pub struct Args {
     /// Input file to compile. Reads from stdin when omitted or `-`.
     pub input: Option<PathBuf>,
 
-    /// Compile MUL to MIL text instead of MIDI.
+    /// Input is MIL: compile MIL to MIDI.
     #[arg(long)]
-    pub mil: bool,
+    pub from_mil: bool,
+
+    /// Output is MIL: compile MUL to MIL.
+    #[arg(long)]
+    pub to_mil: bool,
 
     /// Output file. Writes to stdout when `-`.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 }
 
-/// Source format of the input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputFormat {
-    Mul,
-    Mil,
-}
-
-/// Compile job selected from the input format and the `--mil` flag.
+/// Compile job selected from the CLI switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job {
     MulToMil,
@@ -57,24 +60,27 @@ pub struct Plan {
 }
 
 /// Resolve CLI arguments into a [`Plan`]. Pure and unit-testable.
+///
+/// The job is fully explicit: `--to-mil` is MUL -> MIL, `--from-mil` is
+/// MIL -> MIDI, no switches is MUL -> MIDI, and both switches together is
+/// an error. File extensions are not inspected.
 pub fn plan(args: &Args) -> Result<Plan, String> {
-    // Stdin (omitted or `-`) defaults to MUL input (see plan.md decisions).
-    let (input, input_format) = match args.input.as_deref() {
-        None => (None, InputFormat::Mul),
-        Some(p) if p.as_os_str() == "-" => (None, InputFormat::Mul),
-        Some(p) => match p.extension().and_then(|e| e.to_str()) {
-            Some("mul") => (Some(p.to_path_buf()), InputFormat::Mul),
-            Some("mil") => (Some(p.to_path_buf()), InputFormat::Mil),
-            Some(other) => return Err(format!("unsupported input extension: .{other}")),
-            None => return Err(format!("input file has no extension: {}", p.display())),
-        },
+    if args.from_mil && args.to_mil {
+        return Err("--from-mil and --to-mil cannot be combined".into());
+    }
+    let job = match (args.from_mil, args.to_mil) {
+        (true, false) => Job::MilToMidi,
+        (false, true) => Job::MulToMil,
+        // No switches: MUL in, MIDI out.
+        (false, false) => Job::MulToMidi,
+        (true, true) => unreachable!("flag combination rejected above"),
     };
 
-    let job = match (input_format, args.mil) {
-        (InputFormat::Mul, true) => Job::MulToMil,
-        (InputFormat::Mul, false) => Job::MulToMidi,
-        (InputFormat::Mil, false) => Job::MilToMidi,
-        (InputFormat::Mil, true) => return Err("--mil cannot be used with MIL input".into()),
+    // No input file, or `-`: read from stdin.
+    let input = match args.input.as_deref() {
+        None => None,
+        Some(p) if p.as_os_str() == "-" => None,
+        Some(p) => Some(p.to_path_buf()),
     };
 
     let output = match args.output.as_deref() {
@@ -94,13 +100,18 @@ pub fn plan(args: &Args) -> Result<Plan, String> {
     })
 }
 
-/// Default output path: input file name with the extension changed.
+/// Default output path: input file name with the output extension appended
+/// (`song.mul` -> `song.mul.mid`). Appending instead of replacing avoids
+/// clobbering the input file (e.g. `--to-mil song.mil` -> `song.mil.mil`).
 fn default_output_path(input: &Path, job: Job) -> PathBuf {
     let ext = match job {
         Job::MulToMil => "mil",
         Job::MulToMidi | Job::MilToMidi => "mid",
     };
-    input.with_extension(ext)
+    let mut name = input.as_os_str().to_os_string();
+    name.push(".");
+    name.push(ext);
+    PathBuf::from(name)
 }
 
 pub fn main() -> ExitCode {
@@ -121,12 +132,17 @@ fn run(args: &Args) -> Result<(), String> {
     write_output(&plan.output, &output)
 }
 
-/// Compile dispatch. Stubs until Steps 3–7 of plan.md land.
-fn compile(job: Job, _input: &[u8]) -> Result<Vec<u8>, String> {
+/// Compile dispatch. MUL jobs land in Steps 6-7 of plan.md.
+fn compile(job: Job, input: &[u8]) -> Result<Vec<u8>, String> {
     match job {
         Job::MulToMil => todo!("Step 7: MUL -> MIL"),
         Job::MulToMidi => todo!("Steps 6-7, then 4: MUL -> MIL -> MIDI"),
-        Job::MilToMidi => todo!("Steps 3-4: MIL -> MIDI"),
+        Job::MilToMidi => {
+            let text =
+                std::str::from_utf8(input).map_err(|e| format!("input is not valid UTF-8: {e}"))?;
+            let mil = crate::mil::parser::parse(text)?;
+            Ok(crate::mil_midi::compile(&mil).to_smf())
+        }
     }
 }
 
@@ -163,34 +179,47 @@ mod tests {
     }
 
     #[test]
-    fn mul_file_defaults_to_midi() {
+    fn no_flags_is_mul_to_midi() {
         let plan = plan(&parse(&["mlc", "song.mul"])).unwrap();
         assert_eq!(plan.input, Some("song.mul".into()));
         assert_eq!(plan.job, Job::MulToMidi);
-        assert_eq!(plan.output, Output::File("song.mid".into()));
+        assert_eq!(plan.output, Output::File("song.mul.mid".into()));
     }
 
     #[test]
-    fn mil_flag_emits_mil_text() {
-        let plan = plan(&parse(&["mlc", "--mil", "song.mul"])).unwrap();
+    fn to_mil_compiles_mul_to_mil() {
+        let plan = plan(&parse(&["mlc", "--to-mil", "song.mul"])).unwrap();
         assert_eq!(plan.job, Job::MulToMil);
-        assert_eq!(plan.output, Output::File("song.mil".into()));
+        assert_eq!(plan.output, Output::File("song.mul.mil".into()));
     }
 
     #[test]
-    fn mil_file_compiles_to_midi() {
-        let plan = plan(&parse(&["mlc", "song.mil"])).unwrap();
+    fn from_mil_compiles_mil_to_midi() {
+        let plan = plan(&parse(&["mlc", "--from-mil", "song.mil"])).unwrap();
         assert_eq!(plan.job, Job::MilToMidi);
-        assert_eq!(plan.output, Output::File("song.mid".into()));
+        assert_eq!(plan.output, Output::File("song.mil.mid".into()));
     }
 
     #[test]
-    fn mil_input_with_mil_flag_is_rejected() {
-        assert!(plan(&parse(&["mlc", "--mil", "song.mil"])).is_err());
+    fn both_flags_is_rejected() {
+        let args = parse(&["mlc", "--from-mil", "--to-mil", "song.mul"]);
+        assert!(plan(&args).is_err());
     }
 
     #[test]
-    fn stdin_defaults_to_mul_to_stdout() {
+    fn extensions_are_not_inspected() {
+        // The switches decide the job; any extension (or none) is fine.
+        let txt = plan(&parse(&["mlc", "--from-mil", "song.txt"])).unwrap();
+        assert_eq!(txt.job, Job::MilToMidi);
+        assert_eq!(txt.output, Output::File("song.txt.mid".into()));
+
+        let bare = plan(&parse(&["mlc", "song"])).unwrap();
+        assert_eq!(bare.job, Job::MulToMidi);
+        assert_eq!(bare.output, Output::File("song.mid".into()));
+    }
+
+    #[test]
+    fn stdin_defaults_to_stdout() {
         let plan = plan(&parse(&["mlc"])).unwrap();
         assert_eq!(plan.input, None);
         assert_eq!(plan.job, Job::MulToMidi);
@@ -198,26 +227,35 @@ mod tests {
     }
 
     #[test]
-    fn stdin_with_mil_flag_is_mul_to_mil_stdout() {
-        let plan = plan(&parse(&["mlc", "--mil"])).unwrap();
+    fn stdin_dash_is_stdin() {
+        let plan = plan(&parse(&["mlc", "-"])).unwrap();
+        assert_eq!(plan.input, None);
+        assert_eq!(plan.output, Output::Stdout);
+    }
+
+    #[test]
+    fn stdin_with_to_mil_is_mul_to_mil_stdout() {
+        let plan = plan(&parse(&["mlc", "--to-mil"])).unwrap();
         assert_eq!(plan.job, Job::MulToMil);
         assert_eq!(plan.output, Output::Stdout);
     }
 
     #[test]
+    fn stdin_with_from_mil_is_mil_to_midi_stdout() {
+        let plan = plan(&parse(&["mlc", "--from-mil"])).unwrap();
+        assert_eq!(plan.job, Job::MilToMidi);
+        assert_eq!(plan.output, Output::Stdout);
+    }
+
+    #[test]
     fn output_override() {
-        let plan = plan(&parse(&["mlc", "-o", "out.wav", "song.mul"])).unwrap();
-        assert_eq!(plan.output, Output::File("out.wav".into()));
+        let plan = plan(&parse(&["mlc", "-o", "out.bin", "song.mul"])).unwrap();
+        assert_eq!(plan.output, Output::File("out.bin".into()));
     }
 
     #[test]
     fn output_dash_is_stdout() {
         let plan = plan(&parse(&["mlc", "-o", "-", "song.mul"])).unwrap();
         assert_eq!(plan.output, Output::Stdout);
-    }
-
-    #[test]
-    fn unknown_extension_is_rejected() {
-        assert!(plan(&parse(&["mlc", "song.txt"])).is_err());
     }
 }

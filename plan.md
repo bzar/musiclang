@@ -63,13 +63,21 @@ Decisions to make explicit during implementation:
 - **Chords**: `M`/`m`/`M7` and `I`–`VII`/`i`–`vii` map each degree `n` to chord
   tones `n, n+2, n+4[, n+6]` (0-based), emitted as `_`-joined notes in one PLAY
   (same start time, multiple simultaneous MIDI notes).
-- **Input format detection**: by file extension (`.mul` vs `.mil`). stdin (or
-  `-`) defaults to **MUL input**, and the default job is MUL → MIDI. `--mil`
-  switches the output to MIL text. MIL exists mostly for debugging compilation
-  issues and to keep the two compilers simple (**decided**).
-- **SMF writing**: `wmidi` provides MIDI data types; if it lacks file writing,
-  hand-roll a minimal SMF writer (~100 lines: header + single track chunk,
-  variable-length deltas) inside `mil_midi`. Verify early (Step 4).
+- **CLI job selection**: fully explicit switches, no extension detection.
+  `--to-mil` = MUL → MIL, `--from-mil` = MIL → MIDI, neither = MUL → MIDI,
+  both together = error. Default output name **appends** the output extension
+  to the input name (`song.mul` → `song.mul.mid`, `--to-mil song.mil` →
+  `song.mil.mil`) so the input file is never clobbered. stdin (or `-`) →
+  stdout. MIL exists mostly for debugging compilation issues and to keep the
+  two compilers simple (**decided**; supersedes the earlier `--mil` +
+  extension-detection design).
+- **SMF writing** (resolved in Step 4): wmidi 4.x has no file writing, but it
+  encodes channel messages (`MidiMessage::bytes_size`/`copy_to_slice`). Events
+  hold `wmidi::MidiMessage`s serialized that way; the SMF container (chunks,
+  VLQ deltas, set-tempo meta) is hand-rolled in `mil_midi`. Conventions:
+  format 1, one SMF track per MIL track, channel = track index mod 16, 64
+  ticks/quarter, fixed velocity 100 (note-off velocity 0), default tempo at
+  tick 0 on track 0, Tempo 0 guarded as 1 BPM, instruments clamped to 0..=127.
 
 ## Steps
 
@@ -116,7 +124,7 @@ non-7-digit mode; chord math for the M7 example
 **Verify:** parse every MIL block in SPEC.md; round-trip tests
 (text → `Mil` → text → `Mil`) are identity; printer output re-parses.
 
-### Step 4 — MIL → MIDI (`mlc::mil_midi`)
+### Step 4 — MIL → MIDI (`mlc::mil_midi`) + CLI wiring ✅ done
 
 - Sans-io evaluator over `&[Statement]` with runtime state: stack values
   (initialized to defaults), per-track positions, current track.
@@ -131,6 +139,10 @@ non-7-digit mode; chord math for the M7 example
 into expected event streams (tick, status, note, velocity); write a tiny MIDI
 file and sanity-check bytes (magic `MThd`, track lengths); optionally play a
 generated file if a MIDI tool is available.
+
+Also landed here: the CLI switch redesign (`--from-mil`/`--to-mil`, no
+extension detection, appended default output extension — see decisions above);
+the `MilToMidi` job is wired end-to-end.
 
 ### Step 5 — MUL domain types (`mlc::mul`)
 
@@ -184,16 +196,18 @@ example, `1_3_5`, `M7 { 1 4 5 1 }`.
 
 ### Step 8 — CLI wiring (`cli.rs`, `main.rs`)
 
-- Dispatch: `.mul` + `--mil` → MUL→MIL text; `.mul` → MUL→MIL→MIDI;
-  `.mil` → MIL→MIDI; stdin defaults per decision above.
-- Output defaulting: input filename with changed extension (`.mul`→`.mil` or
-  `.mid`; `.mil`→`.mid`); `-o -` and missing input → stdout.
+- Dispatch (switches only, per decisions): `--to-mil` → MUL→MIL text;
+  `--from-mil` → MIL→MIDI; neither → MUL→MIL→MIDI; both → error.
+  (`MilToMidi` already wired in Step 4.)
+- Output defaulting: input filename with appended extension (`.mid`/`.mil`);
+  `-o -` and missing input → stdout. (Landed with the Step 4 redesign.)
 - Real error reporting (parse errors with position, I/O errors) instead of panics;
   exit codes.
 
 **Verify:** end-to-end tests via `assert_cmd`-style invocation or direct
-function calls: `mlc --mil examples/twinkle.mul` matches golden MIL;
-`mlc examples/twinkle.mil` produces a valid MIDI file; stdin/stdout paths work.
+function calls: `mlc --to-mil examples/twinkle.mul` matches golden MIL;
+`mlc --from-mil examples/twinkle.mil` produces a valid MIDI file;
+stdin/stdout paths work.
 
 ### Step 9 — Polish
 
@@ -218,12 +232,11 @@ fixtures to MIDI and inspects output (bytes/tool).
 
 ## Risks / open questions
 
-- **wmidi file support**: if wmidi cannot write SMF files, Step 4 includes a
-  hand-rolled minimal writer (scoped, testable). Fallback: add `midi-file` crate.
 - **SPEC ambiguities** to resolve while implementing (decide, then document here):
-  - Exact track-allocation policy for nested `[ ]` blocks.
-  - Whether MIL `PLAY` may mix pauses and chords in one statement (assumed yes).
-  - Velocity for notes (assumed fixed default, e.g. 64 or 100).
+  - Exact track-allocation policy for nested `[ ]` blocks (Step 7).
+- Resolved: wmidi has no SMF file writing → hand-rolled container + wmidi
+  message encoding (Step 4); MIL `PLAY` may mix pauses and chords (yes);
+  velocity fixed at 100.
 - **Scope creep guard**: stick to SPEC features; no extra MUL syntax unless asked.
 
 ## Milestone summary

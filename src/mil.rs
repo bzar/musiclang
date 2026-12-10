@@ -20,6 +20,17 @@ pub enum Stack {
 }
 
 impl Stack {
+    /// All stacks in declaration order; supports `Stack as usize` indexing.
+    pub const ALL: [Stack; 7] = [
+        Stack::Mode,
+        Stack::Tonic,
+        Stack::Octave,
+        Stack::Duration,
+        Stack::Tempo,
+        Stack::Instrument,
+        Stack::Track,
+    ];
+
     /// Stack name as it appears in MIL text.
     pub fn name(self) -> &'static str {
         match self {
@@ -144,6 +155,58 @@ pub enum Value {
     /// General MIDI program number.
     Instrument(u8),
     Track(u8),
+}
+
+impl Value {
+    /// Typed accessors; `None` if the value belongs to another stack.
+    pub fn as_mode(&self) -> Option<&Mode> {
+        match self {
+            Value::Mode(mode) => Some(mode),
+            _ => None,
+        }
+    }
+
+    pub fn as_tonic(&self) -> Option<u8> {
+        match self {
+            Value::Tonic(tonic) => Some(*tonic),
+            _ => None,
+        }
+    }
+
+    pub fn as_octave(&self) -> Option<u8> {
+        match self {
+            Value::Octave(octave) => Some(*octave),
+            _ => None,
+        }
+    }
+
+    pub fn as_duration(&self) -> Option<u16> {
+        match self {
+            Value::Duration(duration) => Some(*duration),
+            _ => None,
+        }
+    }
+
+    pub fn as_tempo(&self) -> Option<u16> {
+        match self {
+            Value::Tempo(tempo) => Some(*tempo),
+            _ => None,
+        }
+    }
+
+    pub fn as_instrument(&self) -> Option<u8> {
+        match self {
+            Value::Instrument(instrument) => Some(*instrument),
+            _ => None,
+        }
+    }
+
+    pub fn as_track(&self) -> Option<u8> {
+        match self {
+            Value::Track(track) => Some(*track),
+            _ => None,
+        }
+    }
 }
 
 /// A single pitch: a 0-based scale degree with a net semitone adjustment

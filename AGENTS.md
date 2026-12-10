@@ -4,11 +4,13 @@ You are building a compiler for MusicLang. The two representations of the langua
 
 ## Features
 
-- Compile MUL to MIL: `mlc --mil song.mul`
-- Compile MIL to MIDI: `mlc song.mil`
+- Compile MUL to MIL: `mlc --to-mil song.mul`
+- Compile MIL to MIDI: `mlc --from-mil song.mil`
 - Compile MUL directly to MIDI: `mlc song.mul`
+- `--from-mil` and `--to-mil` cannot be combined
 - Set output file with `-o filename`,
-  - If not provided, use input file name with changed extension
+  - If not provided, append the output extension to the input file name
+    (`song.mul` → `song.mul.mid`)
 - If input file name is not given, assume stdin and write to stdout
 - If output file name is `-`, write to stdout
 
