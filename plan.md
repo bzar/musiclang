@@ -40,6 +40,14 @@ Confirmed:
   events; each event is a chord (`_`-joined notes sounding together, lasting
   one Duration) or a pause (`-`). Space-separated items are sequential.
   Mode and Tonic values are hexadecimal in MIL text; other stacks decimal.
+- **MUL AST is built for extension** (user DECISION, Step 5): more chords,
+  modes, and expressions are expected later. Extension points are additive and
+  data-driven — the `MODES` table (new mode = new row), the `ChordKind` enum
+  (new chord = new variant), the `Push` enum (new context = new variant), and
+  the `Expr` enum (new form = new variant). Context expressions share one
+  `Expr::Context { pushes, inner }` form rather than one variant per stack, so
+  a new setting does not multiply AST variants. The AST is semantic: mode
+  names and pitch names are resolved to hex modes / semitone tonics as built.
 
 Decisions to make explicit during implementation:
 
@@ -144,24 +152,31 @@ Also landed here: the CLI switch redesign (`--from-mil`/`--to-mil`, no
 extension detection, appended default output extension — see decisions above);
 the `MilToMidi` job is wired end-to-end.
 
-### Step 5 — MUL domain types (`mlc::mul`)
+### Step 5 — MUL domain types (`mlc::mul`) ✅ done
 
-AST for expressions that evaluate to MIL:
+AST for expressions that evaluate to MIL. Shipped shape (refined from the
+sketch below for extensibility — see the MUL-AST decision above):
 
-- `Sequence(Vec<Expr>)` — `{ ... }` or bare space-separated note/duration lists.
-- `Concurrent(Vec<Expr>)` — `[ ... ]`.
-- `Notes(Vec<NoteTok>)` — degree numbers with `#`/`b`, `_` chords, `-` pauses,
-  interleaved with duration expressions (SPEC's `... 2 1/2 1` case).
-- `Chord { kind: Major | Minor | Major7, inner: Box<Expr> }` — `M`, `m`, `M7`,
-  and degree forms `I`–`VII` / `i`–`vii` (which compile to `M <n>` / `m <n>`).
-- Context expressions: `Mode(Mode)` (`major`/`ionian`/`dorian`/... → hex),
-  `Tonic(Tonic)` (degree or pitch name like `C4`, `A#3`), `Octave(u8)`,
-  `Tempo(u16)`, `Duration(Duration)` (`1/4`, `1/2`, integer), `Instrument(u8)`,
-  `Track(u8)`.
-- Mode name → hex digit table (ionian `024579B`, dorian `023579A`, phrygian,
-  lydian, mixolydian, aeolian, locrian).
+- `Expr::Sequence(Vec<Expr>)` — `{ ... }` or a bare space-separated run.
+- `Expr::Concurrent(Vec<Expr>)` — `[ ... ]`.
+- `Expr::Notes(Vec<NoteEvent>)` — a note run. `NoteEvent` is `Notes(Vec<NoteTok>)`
+  (`_`-joined, sounds together), `Pause` (`-`), or `Duration(Duration)` (a
+  mid-run duration marker, the SPEC's `... 2 1/2 1` case). `NoteTok` is a
+  1-based degree + net accidental (`#`/`b`).
+- `Expr::Chord(Chord)` with `Chord { kind: ChordKind, inner: Box<Expr> }`;
+  `ChordKind` = Major | Minor | Major7 (additive enum). Degree forms `I`–`VII`
+  / `i`–`vii` desugar (in the Step 6 parser) to a chord wrapping the matching
+  single degree, e.g. `I` ≡ `M 1`, `ii` ≡ `m 2`.
+- `Expr::Context(Context)` with `Context { pushes: Vec<Push>, inner }` — one
+  unified wrapping form; `Push` = Mode | Tonic | Octave | Tempo | Duration |
+  Instrument | Track (additive enum). A pitch name like `F5` pushes two values
+  (Tonic + Octave).
+- Data tables: `MODES: &[(&str, &str)]` + `mode_by_name` (seven diatonic modes
+  plus `major`/`minor` aliases); `LETTER_SEMITONES` + `letter_semitones`.
+- `Duration { num, den }` (fraction of a whole note) with `to_256ths()`.
 
-**Verify:** AST construction unit tests (no parsing yet); exhaustive mode table test.
+**Verify:** unit tests for AST construction (no parsing yet); exhaustive mode
+table test. — 17 tests, all green.
 
 ### Step 6 — MUL parser (`mlc::mul::parser`, nom)
 
