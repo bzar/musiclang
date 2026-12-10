@@ -5,3 +5,295 @@
 
 pub mod emit;
 pub mod parser;
+
+/// The seven MIL value stacks. Each has a default bottom value that is never
+/// popped (see SPEC.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stack {
+    Mode,
+    Tonic,
+    Octave,
+    Duration,
+    Tempo,
+    Instrument,
+    Track,
+}
+
+impl Stack {
+    /// Stack name as it appears in MIL text.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stack::Mode => "Mode",
+            Stack::Tonic => "Tonic",
+            Stack::Octave => "Octave",
+            Stack::Duration => "Duration",
+            Stack::Tempo => "Tempo",
+            Stack::Instrument => "Instrument",
+            Stack::Track => "Track",
+        }
+    }
+
+    /// Default (bottom) value of the stack, per SPEC.md.
+    pub fn default_value(self) -> Value {
+        match self {
+            Stack::Mode => Value::Mode(Mode::default()),
+            Stack::Tonic => Value::Tonic(0),
+            Stack::Octave => Value::Octave(4),
+            Stack::Duration => Value::Duration(64),
+            Stack::Tempo => Value::Tempo(100),
+            Stack::Instrument => Value::Instrument(0),
+            Stack::Track => Value::Track(0),
+        }
+    }
+}
+
+/// A scale mode: the semitone offsets of the scale degrees from the tonic,
+/// stored as hex digit values (`0`–`15`). The default MIL mode is ionian
+/// `024579B`.
+///
+/// The mode length is not required to be 7: note wrapping uses the mode
+/// length (see the DECISION in plan.md), so differently sized scales are
+/// supported.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Mode(Vec<u8>);
+
+impl Mode {
+    /// Create a mode from hex digit values. Returns `None` for an empty mode
+    /// (note math would divide by zero).
+    pub fn new(digits: Vec<u8>) -> Option<Mode> {
+        (!digits.is_empty()).then_some(Mode(digits))
+    }
+
+    /// Parse a mode from hex text like `024579B` (digits case-insensitive).
+    pub fn from_hex(text: &str) -> Option<Mode> {
+        text.chars()
+            .map(|c| c.to_digit(16).map(|d| d as u8))
+            .collect::<Option<Vec<u8>>>()
+            .and_then(Mode::new)
+    }
+
+    /// The mode's digits as hex digit values.
+    pub fn digits(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Number of digits (the scale length).
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the mode has no digits. Always false for valid modes.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Canonical hex text, e.g. `024579B`.
+    pub fn to_hex(&self) -> String {
+        self.0
+            .iter()
+            .map(|d| char::from_digit(u32::from(*d), 16).unwrap().to_ascii_uppercase())
+            .collect()
+    }
+
+    /// Semitone offset of the scale degree at `index` (no wrapping).
+    pub fn semitone(&self, index: usize) -> u8 {
+        self.0[index]
+    }
+
+    /// Compute the semitone number of a note (SPEC.md "Note notation"):
+    ///
+    /// ```text
+    /// mode[degree % len] + (degree / len) * 12 + accidental + tonic + octave * 12
+    /// ```
+    ///
+    /// `degree` is the 0-based MIL scale index (MUL notes are 1-based) and
+    /// `accidental` the net semitone adjustment (`#` = +1, `b` = -1). Degrees
+    /// wrap over the mode length with octave increments; Euclidean division
+    /// keeps the index in bounds even for negative degrees.
+    ///
+    /// The result is semitones above the lowest C, per SPEC (middle C = 48 at
+    /// defaults). MIDI output adds 12 so that Octave 4 = middle C = MIDI 60
+    /// (decided in Step 2, see plan.md). Only pathological inputs (e.g. a low
+    /// degree with many flats) can make the result negative.
+    pub fn note_semitones(&self, degree: i16, accidental: i8, tonic: u8, octave: u8) -> i32 {
+        let len = self.len() as i16;
+        let octave_shift = i32::from(degree.div_euclid(len)) * 12;
+        let scale = i32::from(self.0[degree.rem_euclid(len) as usize]);
+        scale + octave_shift + i32::from(accidental) + i32::from(tonic) + i32::from(octave) * 12
+    }
+}
+
+impl Default for Mode {
+    /// Ionian/major: `024579B`.
+    fn default() -> Mode {
+        Mode(vec![0, 2, 4, 5, 7, 9, 11])
+    }
+}
+
+/// Payload of a `PUSH` statement; one variant per stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Mode(Mode),
+    /// Tonic in semitones (hexadecimal in MIL text).
+    Tonic(u8),
+    Octave(u8),
+    /// Note duration in 256th notes (default 64 = quarter note).
+    Duration(u16),
+    /// Tempo in BPM.
+    Tempo(u16),
+    /// General MIDI program number.
+    Instrument(u8),
+    Track(u8),
+}
+
+/// A note in a `PLAY` statement. Chords are multiple `Note`s sharing one
+/// `Play` (sounding together); written `_`-joined in MIL text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Note {
+    /// A scale degree (0-based) with a net semitone adjustment (`#` = +1,
+    /// `b` = -1; e.g. `3b` → `{ degree: 2, accidental: -1 }`).
+    Pitch { degree: i16, accidental: i8 },
+    /// A pause: advances the track position by the current Duration.
+    Pause,
+}
+
+/// A MIL statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Statement {
+    Push(Stack, Value),
+    Pop(Stack),
+    /// Play notes on the current track; multiple notes sound together.
+    Play(Vec<Note>),
+    /// Sync the listed tracks to the maximum of their current positions.
+    Sync(Vec<u8>),
+}
+
+/// A complete MIL program.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mil(Vec<Statement>);
+
+impl Mil {
+    pub fn new(statements: Vec<Statement>) -> Mil {
+        Mil(statements)
+    }
+
+    pub fn statements(&self) -> &[Statement] {
+        &self.0
+    }
+}
+
+impl FromIterator<Statement> for Mil {
+    fn from_iter<I: IntoIterator<Item = Statement>>(iter: I) -> Mil {
+        Mil(iter.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_defaults_match_spec() {
+        assert_eq!(Mode::default().to_hex(), "024579B");
+        assert_eq!(Stack::Mode.default_value(), Value::Mode(Mode::default()));
+        assert_eq!(Stack::Tonic.default_value(), Value::Tonic(0));
+        assert_eq!(Stack::Octave.default_value(), Value::Octave(4));
+        assert_eq!(Stack::Duration.default_value(), Value::Duration(64));
+        assert_eq!(Stack::Tempo.default_value(), Value::Tempo(100));
+        assert_eq!(Stack::Instrument.default_value(), Value::Instrument(0));
+        assert_eq!(Stack::Track.default_value(), Value::Track(0));
+    }
+
+    #[test]
+    fn stack_names() {
+        let names = [
+            Stack::Mode,
+            Stack::Tonic,
+            Stack::Octave,
+            Stack::Duration,
+            Stack::Tempo,
+            Stack::Instrument,
+            Stack::Track,
+        ]
+        .map(Stack::name);
+        assert_eq!(
+            names,
+            ["Mode", "Tonic", "Octave", "Duration", "Tempo", "Instrument", "Track"]
+        );
+    }
+
+    #[test]
+    fn mode_hex_round_trip() {
+        assert_eq!(Mode::from_hex("023579A").unwrap().to_hex(), "023579A");
+        assert_eq!(Mode::from_hex("024579b").unwrap(), Mode::default());
+        assert!(Mode::from_hex("").is_none());
+        assert!(Mode::from_hex("0G4").is_none());
+        assert!(Mode::new(vec![]).is_none());
+    }
+
+    #[test]
+    fn semitones_default_context() {
+        // `1 3 5` in the default context: C, E, G.
+        let mode = Mode::default();
+        assert_eq!(mode.note_semitones(0, 0, 0, 4), 48);
+        assert_eq!(mode.note_semitones(2, 0, 0, 4), 52);
+        assert_eq!(mode.note_semitones(4, 0, 0, 4), 55);
+    }
+
+    #[test]
+    fn semitones_accidentals_and_tonic() {
+        let mode = Mode::default();
+        // `3b` → degree 2, accidental -1.
+        assert_eq!(mode.note_semitones(2, -1, 0, 4), 51);
+        // G major (tonic 7): `1 3 5` → G, B, D.
+        assert_eq!(mode.note_semitones(0, 0, 7, 4), 55);
+        assert_eq!(mode.note_semitones(2, 0, 7, 4), 59);
+        assert_eq!(mode.note_semitones(4, 0, 7, 4), 62);
+    }
+
+    #[test]
+    fn semitones_wrap_by_mode_length() {
+        // Degrees past one mode length wrap with octave increments.
+        let mode = Mode::default();
+        assert_eq!(mode.note_semitones(7, 0, 0, 4), 60);
+        assert_eq!(mode.note_semitones(9, 0, 0, 4), 64);
+        assert_eq!(mode.note_semitones(10, 0, 0, 4), 65);
+
+        // A 3-digit mode wraps with its own length, not 7.
+        let mode = Mode::from_hex("047").unwrap();
+        assert_eq!(mode.note_semitones(0, 0, 0, 4), 48);
+        assert_eq!(mode.note_semitones(3, 0, 0, 4), 60);
+        assert_eq!(mode.note_semitones(4, 0, 0, 4), 64);
+        assert_eq!(mode.note_semitones(7, 0, 0, 4), 76);
+    }
+
+    #[test]
+    fn semitones_m7_chord_degrees() {
+        // M7 example degrees: 0_2_4_6 3_5_7_9 4_6_8_10 0_2_4_6 (defaults).
+        let mode = Mode::default();
+        assert_eq!(mode.note_semitones(6, 0, 0, 4), 59);
+        assert_eq!(mode.note_semitones(7, 0, 0, 4), 60);
+        assert_eq!(mode.note_semitones(9, 0, 0, 4), 64);
+        assert_eq!(mode.note_semitones(10, 0, 0, 4), 65);
+    }
+
+    #[test]
+    fn semitones_never_index_out_of_bounds() {
+        let mode = Mode::default();
+        // Euclidean wrapping keeps negative degrees in bounds.
+        assert_eq!(mode.note_semitones(-1, 0, 0, 4), 47);
+        // Pathological flats may go negative; the caller decides what to do.
+        assert_eq!(mode.note_semitones(0, -2, 0, 4), 46);
+    }
+
+    #[test]
+    fn mil_container() {
+        let mil = Mil::from_iter([
+            Statement::Push(Stack::Tonic, Value::Tonic(5)),
+            Statement::Play(vec![Note::Pitch { degree: 0, accidental: 0 }]),
+        ]);
+        assert_eq!(mil.statements().len(), 2);
+        assert_eq!(Mil::default().statements(), &[] as &[Statement]);
+        assert_eq!(mil.statements()[1], Statement::Play(vec![Note::Pitch { degree: 0, accidental: 0 }]));
+    }
+}

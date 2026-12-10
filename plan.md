@@ -14,7 +14,7 @@ MUL text ──(nom parser)──► MUL AST ──(mlc::mul_mil)──► MIL s
 
 | Path | Contents |
 |---|---|
-| `src/main.rs`, `src/cli.rs` | clap CLI, I/O glue, format dispatch |
+| `src/lib.rs`, `src/main.rs`, `src/cli.rs` | Library root + thin binary; clap CLI, I/O glue, format dispatch |
 | `src/mul.rs`, `src/mul/parser.rs` | MUL domain types (AST) + nom parser |
 | `src/mil.rs`, `src/mil/parser.rs`, `src/mil/emit.rs` | MIL domain types + nom parser + text printer |
 | `src/mul_mil.rs` | Sans-io compiler: MUL AST → MIL statements |
@@ -39,11 +39,14 @@ Confirmed:
 
 Decisions to make explicit during implementation:
 
-- **Note → semitone math**: `scale[degree % len] + (degree / len) * 12 +
+- **Note → semitone math**: `mode[degree % len] + (degree / len) * 12 +
   accidental + tonic + octave * 12`, where `len` is the number of digits in the
   current mode. Wraps with the scale length, not a hard-coded 7, to support
   differently sized scales (**decided**). Accidentals `#`/`b` apply after scale
-  selection, before tonic.
+  selection, before tonic. The result is semitones above the lowest C per SPEC
+  (middle C = 48 at defaults); **MIDI output adds 12 (decided in Step 2) so
+  Octave 4 = middle C = MIDI 60**. (SPEC's worked example is off by one:
+  0-based index 2 is E = 4 → 52 with defaults, not 53.)
 - **Tick resolution**: durations are in 256th notes (default 64 = quarter).
   Use 64 ticks per quarter note, i.e. 1 duration unit = 1 tick, whole note = 256.
 - **Tempo**: BPM on the Tempo stack → MIDI `set_tempo` (µs/quarter = 60e6/bpm).
@@ -79,7 +82,7 @@ Decisions to make explicit during implementation:
 **Verify:** `cargo build`, `cargo test`, `mlc --help` renders; running on a
 fixture fails gracefully (todo panics acceptable at this stage).
 
-### Step 2 — MIL domain types (`mlc::mil`)
+### Step 2 — MIL domain types (`mlc::mil`) ✅ done
 
 - `enum Stack { Mode, Tonic, Octave, Duration, Tempo, Instrument, Track }` with
   `default_value()` and text names.
@@ -213,11 +216,6 @@ fixtures to MIDI and inspects output (bytes/tool).
   - Exact track-allocation policy for nested `[ ]` blocks.
   - Whether MIL `PLAY` may mix pauses and chords in one statement (assumed yes).
   - Velocity for notes (assumed fixed default, e.g. 64 or 100).
-  - SPEC's worked example is off by one: it maps scale index 2 to 5 semitones
-    and gets 53 for note index 3, but 0-based index 2 is E = 4 → 52 with
-    defaults. Also SPEC's `octave * 12` puts middle C at 48 while actual MIDI
-    C4 = 60. Proposal: keep the SPEC formula, add 12 when emitting MIDI so
-    Octave 4 = middle C = 60. Decide in Step 2/4 and record here.
 - **Scope creep guard**: stick to SPEC features; no extra MUL syntax unless asked.
 
 ## Milestone summary
