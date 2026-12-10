@@ -36,6 +36,10 @@ Confirmed:
 - MIL statements: `PUSH <stack> <value>`, `POP <stack>`, `PLAY <note>...`,
   `SYNC <track>...`. Stacks with defaults per SPEC: Mode `024579B`, Tonic `0`,
   Octave `4`, Duration `64`, Tempo `100`, Instrument `0`, Track `0`.
+- **`PLAY` shape (settled in Step 3)**: MIL `PLAY` holds a time sequence of
+  events; each event is a chord (`_`-joined notes sounding together, lasting
+  one Duration) or a pause (`-`). Space-separated items are sequential.
+  Mode and Tonic values are hexadecimal in MIL text; other stacks decimal.
 
 Decisions to make explicit during implementation:
 
@@ -86,11 +90,15 @@ fixture fails gracefully (todo panics acceptable at this stage).
 
 - `enum Stack { Mode, Tonic, Octave, Duration, Tempo, Instrument, Track }` with
   `default_value()` and text names.
-- `Mode` as fixed 7 hex digits (`024579B` etc.); `Value` enum for push payloads.
-- `enum Statement { Push(Stack, Value), Pop(Stack), Play(Vec<Note>), Sync(Vec<u8>) }`.
-- `enum Note { Pitch { degree: i16, accidental: i8 }, Pause }` (degree is 0-based
-  MIL scale index; `_` chords = multiple `Note`s in one `Play`).
-- `Mil` container: `Vec<Statement>`; helper `fn note_semitones(&Mode, degree, accidental, tonic, octave) -> u8`.
+- `Mode`: variable-length hex digit sequence (`024579B` etc.; length not fixed
+  to 7, per DECISION); `Value` enum for push payloads.
+- `enum Statement { Push(Stack, Value), Pop(Stack), Play(Vec<PlayEvent>), Sync(Vec<u8>) }`.
+- `Note` struct `{ degree: i16, accidental: i8 }` (0-based MIL scale index);
+  `PlayEvent` = `Notes(Vec<Note>)` (chord, sounds together) or `Pause`;
+  `PLAY` holds a time sequence (shape settled in Step 3).
+- `Mil` container: `Vec<Statement>`; helper
+  `Mode::note_semitones(degree, accidental, tonic, octave) -> i32`
+  (i32 so pathological flats can go negative instead of wrapping).
 
 **Verify:** unit tests — stack defaults match SPEC; semitone math for `1 3 5`
 in default context → C, E, G = 48, 52, 55 per the SPEC formula (see open
@@ -98,7 +106,7 @@ questions for the MIDI-note offset); wrapping uses mode length, tested with a
 non-7-digit mode; chord math for the M7 example
 (`0_2_4_6 3_5_7_9 4_6_8_10 0_2_4_6`).
 
-### Step 3 — MIL text parser + printer (`mlc::mil::parser`, `mlc::mil::emit`)
+### Step 3 — MIL text parser + printer (`mlc::mil::parser`, `mlc::mil::emit`) ✅ done
 
 - nom parser for MIL statements: `PUSH Mode 023579A`, `PUSH Tonic 5`,
   `POP Duration`, `PLAY 0 0 2 3b -`, `PLAY 0_2_4`, `SYNC 0 1 2 3`; whitespace-

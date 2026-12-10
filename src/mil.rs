@@ -146,13 +146,22 @@ pub enum Value {
     Track(u8),
 }
 
-/// A note in a `PLAY` statement. Chords are multiple `Note`s sharing one
-/// `Play` (sounding together); written `_`-joined in MIL text.
+/// A single pitch: a 0-based scale degree with a net semitone adjustment
+/// (`#` = +1, `b` = -1; e.g. `3b` → `{ degree: 3, accidental: -1 }`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Note {
-    /// A scale degree (0-based) with a net semitone adjustment (`#` = +1,
-    /// `b` = -1; e.g. `3b` → `{ degree: 2, accidental: -1 }`).
-    Pitch { degree: i16, accidental: i8 },
+pub struct Note {
+    pub degree: i16,
+    pub accidental: i8,
+}
+
+/// One element of a `PLAY`: simultaneous notes (a chord), or a pause.
+///
+/// A `PLAY` statement is a time sequence of events, each lasting the current
+/// Duration. In MIL text, `_` joins the notes that sound together (a chord).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayEvent {
+    /// One or more notes sounding together (a chord when more than one).
+    Notes(Vec<Note>),
     /// A pause: advances the track position by the current Duration.
     Pause,
 }
@@ -162,8 +171,8 @@ pub enum Note {
 pub enum Statement {
     Push(Stack, Value),
     Pop(Stack),
-    /// Play notes on the current track; multiple notes sound together.
-    Play(Vec<Note>),
+    /// Play a time sequence of events on the current track.
+    Play(Vec<PlayEvent>),
     /// Sync the listed tracks to the maximum of their current positions.
     Sync(Vec<u8>),
 }
@@ -290,10 +299,19 @@ mod tests {
     fn mil_container() {
         let mil = Mil::from_iter([
             Statement::Push(Stack::Tonic, Value::Tonic(5)),
-            Statement::Play(vec![Note::Pitch { degree: 0, accidental: 0 }]),
+            Statement::Play(vec![PlayEvent::Notes(vec![Note {
+                degree: 0,
+                accidental: 0,
+            }])]),
         ]);
         assert_eq!(mil.statements().len(), 2);
         assert_eq!(Mil::default().statements(), &[] as &[Statement]);
-        assert_eq!(mil.statements()[1], Statement::Play(vec![Note::Pitch { degree: 0, accidental: 0 }]));
+        assert_eq!(
+            mil.statements()[1],
+            Statement::Play(vec![PlayEvent::Notes(vec![Note {
+                degree: 0,
+                accidental: 0,
+            }])])
+        );
     }
 }
