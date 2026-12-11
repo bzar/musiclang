@@ -1,1 +1,807 @@
 //! nom parser for MUL text (Step 6 of `plan.md`).
+//!
+//! A MUL file is a whitespace-separated sequence of expressions. Tokens are
+//! either structural characters (`{` `}` `[` `]`) or *words*: the longest run
+//! of characters that are neither whitespace nor structural. The expression
+//! parser reads one token, classifies it, and — if it is a function head —
+//! recursively reads the single expression it wraps.
+
+use nom::{
+    bytes::complete::{tag, take_while1},
+    IResult, Parser,
+};
+
+use crate::mil::Mode;
+
+use super::{
+    letter_semitones, mode_by_name, Chord, ChordKind, Context, Duration, Expr, Literal, Mul,
+    NoteTok, Push,
+};
+
+/// Parse MUL text into a [`Mul`] program.
+pub fn parse(text: &str) -> Result<Mul, String> {
+    let mut exprs = Vec::new();
+    let mut rest = skip_ws(text);
+    while !rest.is_empty() {
+        match expr(rest) {
+            Ok((next, e)) => {
+                exprs.push(e);
+                rest = skip_ws(next);
+            }
+            Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
+                let offset = text.len() - e.input.len();
+                return Err(format!("MUL parse error at byte {offset}"));
+            }
+            Err(nom::Err::Incomplete(_)) => {
+                return Err("MUL parse error: unexpected end of input".to_string());
+            }
+        }
+    }
+    Ok(Mul::new(exprs))
+}
+
+/// Skip leading whitespace (spaces, tabs, newlines, ...).
+fn skip_ws(input: &str) -> &str {
+    let idx = input
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace())
+        .map(|(i, _)| i)
+        .unwrap_or(input.len());
+    &input[idx..]
+}
+
+/// Parse one expression.
+fn expr(input: &str) -> IResult<&str, Expr> {
+    let input = skip_ws(input);
+    if input.starts_with('{') {
+        sequence(input)
+    } else if input.starts_with('[') {
+        concurrent(input)
+    } else {
+        word_expr(input)
+    }
+}
+
+/// Parse a `{ ... }` sequence of expressions.
+fn sequence(input: &str) -> IResult<&str, Expr> {
+    let (input, _) = tag("{")(input)?;
+    let mut exprs = Vec::new();
+    let mut rest = input;
+    loop {
+        rest = skip_ws(rest);
+        if let Some(after) = rest.strip_prefix('}') {
+            rest = after;
+            break;
+        }
+        match expr(rest) {
+            Ok((next, e)) => {
+                exprs.push(e);
+                rest = next;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((rest, Expr::Sequence(exprs)))
+}
+
+/// Parse a `[ ... ]` concurrent block; each expression gets its own track.
+fn concurrent(input: &str) -> IResult<&str, Expr> {
+    let (input, _) = tag("[")(input)?;
+    let mut exprs = Vec::new();
+    let mut rest = input;
+    loop {
+        rest = skip_ws(rest);
+        if let Some(after) = rest.strip_prefix(']') {
+            rest = after;
+            break;
+        }
+        match expr(rest) {
+            Ok((next, e)) => {
+                exprs.push(e);
+                rest = next;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((rest, Expr::Concurrent(exprs)))
+}
+
+/// Read a word token and turn it into an expression.
+fn word_expr(input: &str) -> IResult<&str, Expr> {
+    let word_start = input;
+    let (input, w) = word(input)?;
+    match classify_word(w) {
+        Some(WordKind::Note(tok)) => Ok((input, note_expr(tok))),
+        Some(WordKind::ChordNotes(toks)) => Ok((input, notes_expr(toks))),
+        Some(WordKind::Degree(deg, minor)) => Ok((input, degree_expr(deg, minor))),
+        Some(WordKind::Pause) => Ok((input, pause_expr())),
+        Some(WordKind::Mode(mode)) => {
+            let (input, inner) = expr(input)?;
+            Ok((input, context_expr(vec![Push::Mode(mode)], inner)))
+        }
+        Some(WordKind::ChordName(kind)) => {
+            let (input, inner) = expr(input)?;
+            Ok((input, chord_expr(kind, inner)))
+        }
+        Some(WordKind::Tempo) => {
+            let input = skip_ws(input);
+            let tempo_start = input;
+            let (input, num) = word(input)?;
+            let tempo: u16 = match num.parse() {
+                Ok(t) => t,
+                Err(_) => {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        tempo_start,
+                        nom::error::ErrorKind::Fail,
+                    )));
+                }
+            };
+            let (input, inner) = expr(input)?;
+            Ok((input, context_expr(vec![Push::Tempo(tempo)], inner)))
+        }
+        Some(WordKind::Duration(dur)) => {
+            let (input, inner) = expr(input)?;
+            Ok((input, context_expr(vec![Push::Duration(dur)], inner)))
+        }
+        Some(WordKind::Pitch { tonic, octave }) => {
+            let mut pushes = vec![Push::Tonic(tonic)];
+            if let Some(oct) = octave {
+                pushes.push(Push::Octave(oct));
+            }
+            let (input, inner) = expr(input)?;
+            Ok((input, context_expr(pushes, inner)))
+        }
+        _ => Err(nom::Err::Failure(nom::error::Error::new(
+            word_start,
+            nom::error::ErrorKind::Fail,
+        ))),
+    }
+}
+
+/// Read one word: the longest run of characters that are neither whitespace
+/// nor a structural character.
+fn word(input: &str) -> IResult<&str, &str> {
+    take_while1(|c: char| !c.is_whitespace() && !matches!(c, '{' | '}' | '[' | ']')).parse(input)
+}
+
+/// The kind of a word token.
+enum WordKind {
+    Note(NoteTok),
+    ChordNotes(Vec<NoteTok>),
+    Degree(u16, bool),
+    Mode(Mode),
+    ChordName(ChordKind),
+    Tempo,
+    Duration(Duration),
+    Pitch {
+        tonic: u8,
+        octave: Option<u8>,
+    },
+    Pause,
+}
+
+/// Classify a word token into a [`WordKind`], or `None` if it is not a
+/// complete expression (yet) or is malformed.
+///
+/// Checks are ordered so that longer keywords win over shorter, overlapping
+/// forms (e.g. the mode `dorian` before a pitch name starting with `d`).
+fn classify_word(w: &str) -> Option<WordKind> {
+    // Mode names (case-insensitive).
+    if let Some(mode) = mode_by_name(w) {
+        return Some(WordKind::Mode(mode));
+    }
+    // The `tempo` keyword (case-insensitive); its number is read next.
+    if w.eq_ignore_ascii_case("tempo") {
+        return Some(WordKind::Tempo);
+    }
+    // Chord names (case-sensitive: `M`, `m`, and `M7` are distinct).
+    match w {
+        "M7" => return Some(WordKind::ChordName(ChordKind::Major7)),
+        "M" => return Some(WordKind::ChordName(ChordKind::Major)),
+        "m" => return Some(WordKind::ChordName(ChordKind::Minor)),
+        _ => {}
+    }
+    // Degrees (I–VII major, i–vii minor).
+    if let Some((deg, minor)) = parse_degree(w) {
+        return Some(WordKind::Degree(deg, minor));
+    }
+    let first = w.chars().next()?;
+    // Pitch names (start with a pitch letter, e.g. `C4`, `A#4`, `G`).
+    if letter_semitones(first).is_some() {
+        let (tonic, octave) = parse_pitch_name(w)?;
+        return Some(WordKind::Pitch { tonic, octave });
+    }
+    // Digit-starting words: `_` chords, `/` durations, or plain notes.
+    if first.is_ascii_digit() {
+        if w.contains('_') {
+            return Some(WordKind::ChordNotes(parse_chord_notes(w)?));
+        }
+        if w.contains('/') {
+            return Some(WordKind::Duration(parse_fraction(w)?));
+        }
+        return Some(WordKind::Note(parse_note(w)?));
+    }
+    // Pause.
+    if w == "-" {
+        return Some(WordKind::Pause);
+    }
+    None
+}
+
+/// Parse a `_`-joined chord: each `_`-separated part is a note.
+fn parse_chord_notes(w: &str) -> Option<Vec<NoteTok>> {
+    w.split('_').map(parse_note).collect()
+}
+
+/// Parse a `num/den` duration fraction.
+fn parse_fraction(w: &str) -> Option<Duration> {
+    let mut parts = w.split('/');
+    let num: u16 = parts.next()?.parse().ok()?;
+    let den: u16 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None; // More than one `/`.
+    }
+    Some(Duration::new(num, den))
+}
+
+/// Parse a pitch name: a pitch letter, optional `#`/`b` accidentals, and an
+/// optional octave. Returns the tonic (semitone 0–11) and the octave, if given.
+///
+/// The accidental sum is reduced mod 12, so `Cb` wraps to 11 (B) and `B#` to 0
+/// (C). Accidentals must precede the octave (`C#4`, not `C4#`).
+fn parse_pitch_name(w: &str) -> Option<(u8, Option<u8>)> {
+    let mut chars = w.chars();
+    let base = letter_semitones(chars.next()?)?;
+    let mut accidental: i32 = 0;
+    let mut octave_str = String::new();
+    let mut seen_octave = false;
+    for c in chars {
+        if c.is_ascii_digit() {
+            seen_octave = true;
+            octave_str.push(c);
+        } else if !seen_octave && (c == '#' || c == 'b') {
+            accidental += if c == '#' { 1 } else { -1 };
+        } else {
+            return None;
+        }
+    }
+    let tonic = (i32::from(base) + accidental).rem_euclid(12) as u8;
+    let octave = if octave_str.is_empty() {
+        None
+    } else {
+        Some(octave_str.parse().ok()?)
+    };
+    Some((tonic, octave))
+}
+
+/// Parse a Roman-numeral degree: uppercase = major, lowercase = minor.
+fn parse_degree(w: &str) -> Option<(u16, bool)> {
+    let first = w.chars().next()?;
+    let minor = if first.is_ascii_lowercase() {
+        true
+    } else if first.is_ascii_uppercase() {
+        false
+    } else {
+        return None;
+    };
+    let upper = w.to_ascii_uppercase();
+    match upper.as_str() {
+        "I" => Some((1, minor)),
+        "II" => Some((2, minor)),
+        "III" => Some((3, minor)),
+        "IV" => Some((4, minor)),
+        "V" => Some((5, minor)),
+        "VI" => Some((6, minor)),
+        "VII" => Some((7, minor)),
+        _ => None,
+    }
+}
+
+/// Parse a single note: leading digits (degree) followed by `#`/`b` accidentals.
+fn parse_note(w: &str) -> Option<NoteTok> {
+    let mut chars = w.chars().peekable();
+    let mut degree_str = String::new();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            degree_str.push(c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if degree_str.is_empty() {
+        return None;
+    }
+    let degree: u16 = degree_str.parse().ok()?;
+    let mut accidental: i8 = 0;
+    for c in chars {
+        match c {
+            '#' => accidental = accidental.checked_add(1)?,
+            'b' => accidental = accidental.checked_sub(1)?,
+            _ => return None,
+        }
+    }
+    Some(NoteTok { degree, accidental })
+}
+
+fn note_expr(tok: NoteTok) -> Expr {
+    Expr::Literal(Literal::Notes(vec![tok]))
+}
+
+fn notes_expr(toks: Vec<NoteTok>) -> Expr {
+    Expr::Literal(Literal::Notes(toks))
+}
+
+fn degree_expr(deg: u16, minor: bool) -> Expr {
+    let kind = if minor {
+        ChordKind::Minor
+    } else {
+        ChordKind::Major
+    };
+    Expr::Chord(Chord {
+        kind,
+        inner: Box::new(note_expr(NoteTok {
+            degree: deg,
+            accidental: 0,
+        })),
+    })
+}
+
+fn chord_expr(kind: ChordKind, inner: Expr) -> Expr {
+    Expr::Chord(Chord {
+        kind,
+        inner: Box::new(inner),
+    })
+}
+
+fn context_expr(pushes: Vec<Push>, inner: Expr) -> Expr {
+    Expr::Context(Context {
+        pushes,
+        inner: Box::new(inner),
+    })
+}
+
+fn pause_expr() -> Expr {
+    Expr::Literal(Literal::Pause)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mul::{
+        Chord, ChordKind, Context, Duration, Expr, Literal, mode_by_name, NoteTok, Push,
+    };
+
+    #[test]
+    fn parses_a_single_note() {
+        let mul = parse("1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Literal(Literal::Notes(vec![NoteTok {
+                degree: 1,
+                accidental: 0
+            }]))]
+        );
+    }
+
+    #[test]
+    fn parses_a_pause() {
+        let mul = parse("-").unwrap();
+        assert_eq!(mul.exprs(), &[Expr::Literal(Literal::Pause)]);
+    }
+
+    #[test]
+    fn parses_note_accidentals() {
+        let mul = parse("3b 4# 5## 6bb").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[
+                note(3, -1),
+                note(4, 1),
+                note(5, 2),
+                note(6, -2),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_a_run_of_notes() {
+        let mul = parse("1 3 5").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0), note(3, 0), note(5, 0)]);
+    }
+
+    #[test]
+    fn parses_chord_notes() {
+        let mul = parse("1_3_5").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Literal(Literal::Notes(vec![
+                NoteTok { degree: 1, accidental: 0 },
+                NoteTok { degree: 3, accidental: 0 },
+                NoteTok { degree: 5, accidental: 0 },
+            ]))]
+        );
+    }
+
+    #[test]
+    fn parses_chord_notes_with_accidentals() {
+        let mul = parse("1_3b_5").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Literal(Literal::Notes(vec![
+                NoteTok { degree: 1, accidental: 0 },
+                NoteTok { degree: 3, accidental: -1 },
+                NoteTok { degree: 5, accidental: 0 },
+            ]))]
+        );
+    }
+
+    #[test]
+    fn parses_a_major_degree_as_a_chord() {
+        let mul = parse("I").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Chord(Chord {
+                kind: ChordKind::Major,
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_minor_degree_as_a_chord() {
+        let mul = parse("ii").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Chord(Chord {
+                kind: ChordKind::Minor,
+                inner: Box::new(note(2, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_brace_sequence() {
+        let mul = parse("{ 1 3 5 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])]
+        );
+    }
+
+    #[test]
+    fn parses_a_bracket_concurrent_block() {
+        let mul = parse("[ 1 3 5 ]").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Concurrent(vec![note(1, 0), note(3, 0), note(5, 0)])]
+        );
+    }
+
+    #[test]
+    fn parses_nested_sequences() {
+        let mul = parse("{ 1 { 2 3 } 4 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![
+                note(1, 0),
+                Expr::Sequence(vec![note(2, 0), note(3, 0)]),
+                note(4, 0),
+            ])]
+        );
+    }
+
+    #[test]
+    fn parses_a_chord_name_wrapping_a_sequence() {
+        // M7 { 1 4 5 1 }
+        let mul = parse("M7 { 1 4 5 1 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Chord(Chord {
+                kind: ChordKind::Major7,
+                inner: Box::new(Expr::Sequence(vec![
+                    note(1, 0),
+                    note(4, 0),
+                    note(5, 0),
+                    note(1, 0),
+                ])),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_mode_wrapping_a_sequence() {
+        // dorian { 1 3 5 }
+        let mul = parse("dorian { 1 3 5 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+                inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_mode_wrapping_a_single_note() {
+        // major 1
+        let mul = parse("major 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Mode(mode_by_name("major").unwrap())],
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_duration_wrapping_a_note() {
+        // 1/2 3
+        let mul = parse("1/2 3").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Duration(Duration::new(1, 2))],
+                inner: Box::new(note(3, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_tempo_wrapping_a_sequence() {
+        // tempo 60 { 1 - }
+        let mul = parse("tempo 60 { 1 - }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Tempo(60)],
+                inner: Box::new(Expr::Sequence(vec![
+                    note(1, 0),
+                    Expr::Literal(Literal::Pause),
+                ])),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_pitch_name_with_octave() {
+        // F5 1
+        let mul = parse("F5 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Tonic(5), Push::Octave(5)],
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_pitch_name_without_octave() {
+        // G 1
+        let mul = parse("G 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Tonic(7)],
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_sharp_pitch_name() {
+        // A#4 1
+        let mul = parse("A#4 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Tonic(10), Push::Octave(4)],
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_a_flat_pitch_name() {
+        // Bb3 1
+        let mul = parse("Bb3 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Tonic(10), Push::Octave(3)],
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_the_spec_dorian_example() {
+        let text = "\
+dorian F5 tempo 60 1/4 {
+  1 1 1 3 2 2 2 4 3 3 2 2 1/2 1
+}
+";
+        let mul = parse(text).unwrap();
+        // Inside the braces the trailing `1/2 1` is a duration context eating
+        // the final note; the outer heads nest right-associatively.
+        let inner = Expr::Sequence(vec![
+            note(1, 0),
+            note(1, 0),
+            note(1, 0),
+            note(3, 0),
+            note(2, 0),
+            note(2, 0),
+            note(2, 0),
+            note(4, 0),
+            note(3, 0),
+            note(3, 0),
+            note(2, 0),
+            note(2, 0),
+            Expr::Context(Context {
+                pushes: vec![Push::Duration(Duration::new(1, 2))],
+                inner: Box::new(note(1, 0)),
+            }),
+        ]);
+        let expected = Expr::Context(Context {
+            pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+            inner: Box::new(Expr::Context(Context {
+                pushes: vec![Push::Tonic(5), Push::Octave(5)],
+                inner: Box::new(Expr::Context(Context {
+                    pushes: vec![Push::Tempo(60)],
+                    inner: Box::new(Expr::Context(Context {
+                        pushes: vec![Push::Duration(Duration::new(1, 4))],
+                        inner: Box::new(inner),
+                    })),
+                })),
+            })),
+        });
+        assert_eq!(mul.exprs(), &[expected]);
+    }
+
+    #[test]
+    fn parses_the_spec_g_major_example() {
+        let text = "\
+G major {
+  1 3 5
+}
+";
+        let mul = parse(text).unwrap();
+        // `G` (tonic, no octave) wraps `major { 1 3 5 }`.
+        let expected = Expr::Context(Context {
+            pushes: vec![Push::Tonic(7)],
+            inner: Box::new(Expr::Context(Context {
+                pushes: vec![Push::Mode(mode_by_name("major").unwrap())],
+                inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])),
+            })),
+        });
+        assert_eq!(mul.exprs(), &[expected]);
+    }
+
+    #[test]
+    fn parses_the_spec_concurrent_example() {
+        let text = "\
+[
+  C4 1/4 { 1 1 4 4 5 5 4 - 4 4 3 3 2 2 1 - }
+  C3 1/2 { I   ii  iii ii  iii ii  I   ii  }
+]
+";
+        let mul = parse(text).unwrap();
+        let seq1 = Expr::Sequence(vec![
+            note(1, 0),
+            note(1, 0),
+            note(4, 0),
+            note(4, 0),
+            note(5, 0),
+            note(5, 0),
+            note(4, 0),
+            Expr::Literal(Literal::Pause),
+            note(4, 0),
+            note(4, 0),
+            note(3, 0),
+            note(3, 0),
+            note(2, 0),
+            note(2, 0),
+            note(1, 0),
+            Expr::Literal(Literal::Pause),
+        ]);
+        let expr1 = Expr::Context(Context {
+            pushes: vec![Push::Tonic(0), Push::Octave(4)],
+            inner: Box::new(Expr::Context(Context {
+                pushes: vec![Push::Duration(Duration::new(1, 4))],
+                inner: Box::new(seq1),
+            })),
+        });
+        let seq2 = Expr::Sequence(vec![
+            major(1),
+            minor(2),
+            minor(3),
+            minor(2),
+            minor(3),
+            minor(2),
+            major(1),
+            minor(2),
+        ]);
+        let expr2 = Expr::Context(Context {
+            pushes: vec![Push::Tonic(0), Push::Octave(3)],
+            inner: Box::new(Expr::Context(Context {
+                pushes: vec![Push::Duration(Duration::new(1, 2))],
+                inner: Box::new(seq2),
+            })),
+        });
+        let expected = Expr::Concurrent(vec![expr1, expr2]);
+        assert_eq!(mul.exprs(), &[expected]);
+    }
+
+    #[test]
+    fn accepts_empty_input() {
+        assert!(parse("").unwrap().exprs().is_empty());
+        assert!(parse("   \n\t  \n").unwrap().exprs().is_empty());
+    }
+
+    #[test]
+    fn rejects_unknown_tokens() {
+        assert!(parse("xyz").is_err());
+        assert!(parse("1 xyz 3").is_err());
+        assert!(parse("1 3 5 }").is_err());
+        assert!(parse("1 3 5 ]").is_err());
+    }
+
+    #[test]
+    fn rejects_unmatched_or_mismatched_brackets() {
+        assert!(parse("{ 1 3 5").is_err()); // missing `}`
+        assert!(parse("[ 1 3 5").is_err()); // missing `]`
+        assert!(parse("{ 1 ]").is_err()); // mismatched
+        assert!(parse("[ 1 }").is_err()); // mismatched
+        assert!(parse("}").is_err()); // stray closer
+        assert!(parse("]").is_err()); // stray closer
+    }
+
+    #[test]
+    fn rejects_a_head_with_no_argument() {
+        assert!(parse("dorian").is_err());
+        assert!(parse("M7").is_err());
+        assert!(parse("1/4").is_err());
+        assert!(parse("F5").is_err());
+        assert!(parse("tempo 60").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_tempo() {
+        assert!(parse("tempo").is_err());
+        assert!(parse("tempo { 1 }").is_err());
+        assert!(parse("tempo abc 1").is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_pitch_names() {
+        assert!(parse("C4b 1").is_err()); // accidental after octave
+        assert!(parse("Cx 1").is_err()); // not a pitch letter pattern
+    }
+
+    #[test]
+    fn rejects_malformed_fractions() {
+        assert!(parse("1/4/5 1").is_err()); // more than one `/`
+        assert!(parse("1/ 1").is_err()); // empty denominator
+        assert!(parse("/4 1").is_err()); // empty numerator
+    }
+
+    fn major(deg: u16) -> Expr {
+        Expr::Chord(Chord {
+            kind: ChordKind::Major,
+            inner: Box::new(note(deg, 0)),
+        })
+    }
+
+    fn minor(deg: u16) -> Expr {
+        Expr::Chord(Chord {
+            kind: ChordKind::Minor,
+            inner: Box::new(note(deg, 0)),
+        })
+    }
+
+    fn note(degree: u16, accidental: i8) -> Expr {
+        Expr::Literal(Literal::Notes(vec![NoteTok { degree, accidental }]))
+    }
+}

@@ -46,18 +46,25 @@ impl Mul {
 
 /// A MUL expression. Each expression evaluates to zero or more MIL statements.
 ///
-/// Most MUL expressions *wrap* a following expression (context settings and
-/// chords); sequences, concurrent blocks, and note runs are the leaves that
-/// actually produce `PLAY`/`SYNC` output.
+/// There are four kinds of expression:
+/// - **Literals** ([`Expr::Literal`]): notes, chords, and pauses — the leaves.
+/// - **Sequences** ([`Expr::Sequence`]): `{ ... }`, a run of expressions.
+/// - **Parallels** ([`Expr::Concurrent`]): `[ ... ]`, concurrent tracks.
+/// - **Functions** ([`Expr::Chord`], [`Expr::Context`]): a head wrapping a
+///   following expression (chord expansion or stack pushes).
+///
+/// A function eats exactly one following expression; to wrap several, group
+/// them in a sequence (`dorian { 1 3 5 }`, not `dorian 1 3 5`). Adjacent
+/// literals in a sequence are folded into one `PLAY` by the MUL → MIL compiler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
+    /// A literal: a note, chord, or pause — the leaves of the expression tree.
+    Literal(Literal),
     /// `{ ... }` or a bare, space-separated run of expressions.
     Sequence(Vec<Expr>),
     /// `[ ... ]` concurrent block; each expression is assigned its own track
     /// and the tracks are synced with the current one (see SPEC.md).
     Concurrent(Vec<Expr>),
-    /// A run of notes, pauses, and duration markers; compiles to `PLAY`.
-    Notes(Vec<NoteEvent>),
     /// A chord expression (M/m/M7 or I–VII/i–vii) wrapping an inner expression.
     Chord(Chord),
     /// A context expression (mode, tonic, tempo, duration, ...) that pushes
@@ -114,7 +121,7 @@ pub enum Push {
     Octave(u8),
     /// `tempo 60` — BPM.
     Tempo(u16),
-    /// `1/4`, `1/2`, or an integer — a note duration.
+    /// `1/4`, `1/2`, ... — a note duration (a fraction of a whole note).
     Duration(Duration),
     /// A General MIDI program number.
     Instrument(u8),
@@ -122,17 +129,18 @@ pub enum Push {
     Track(u8),
 }
 
-/// One element of a [`Expr::Notes`] run.
+/// A literal note value: the leaves of the expression tree.
+///
+/// A literal is the smallest expression: a single note, a `_`-joined chord,
+/// or a pause. Adjacent literals within a [`Expr::Sequence`] are folded into
+/// one `PLAY` statement by the MUL → MIL compiler.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoteEvent {
+pub enum Literal {
     /// One or more `_`-joined notes sounding together (a lone note is a
     /// one-element vector).
     Notes(Vec<NoteTok>),
     /// `-` — a pause lasting the current Duration.
     Pause,
-    /// A duration marker (`1/2`) that changes the Duration for the notes that
-    /// follow it in the run.
-    Duration(Duration),
 }
 
 /// A single MUL note: a 1-based scale degree plus a net accidental.
@@ -234,11 +242,15 @@ pub fn letter_semitones(letter: char) -> Option<u8> {
 mod tests {
     use super::*;
 
-    fn note(degree: u16) -> NoteEvent {
-        NoteEvent::Notes(vec![NoteTok {
+    fn note(degree: u16) -> Expr {
+        Expr::Literal(Literal::Notes(vec![NoteTok {
             degree,
             accidental: 0,
-        }])
+        }]))
+    }
+
+    fn pause() -> Expr {
+        Expr::Literal(Literal::Pause)
     }
 
     fn ctx(pushes: Vec<Push>, inner: Expr) -> Expr {
@@ -302,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn note_event_holds_degree_and_accidental() {
+    fn literal_holds_degree_and_accidental() {
         let flat = NoteTok {
             degree: 3,
             accidental: -1,
@@ -310,8 +322,8 @@ mod tests {
         assert_eq!(flat.degree, 3);
         assert_eq!(flat.accidental, -1);
 
-        // A `_` chord is several NoteToks in one NoteEvent.
-        let chord = NoteEvent::Notes(vec![
+        // A `_` chord is several NoteToks in one Literal.
+        let chord = Literal::Notes(vec![
             NoteTok {
                 degree: 1,
                 accidental: 0,
@@ -326,11 +338,11 @@ mod tests {
             },
         ]);
         match chord {
-            NoteEvent::Notes(v) => {
+            Literal::Notes(v) => {
                 assert_eq!(v.len(), 3);
                 assert_eq!(v[1], NoteTok { degree: 3, accidental: -1 });
             }
-            _ => panic!("expected a note event"),
+            _ => panic!("expected a note literal"),
         }
     }
 
@@ -343,15 +355,15 @@ mod tests {
 
     #[test]
     fn chord_wraps_a_kind_and_an_inner_expression() {
-        // `M7 { 1 4 ... }`: a Major7 chord around the inner expression.
+        // `M7 { 1 4 }`: a Major7 chord around the inner sequence.
         let e = Expr::Chord(Chord {
             kind: ChordKind::Major7,
-            inner: Box::new(Expr::Notes(vec![note(1), note(4)])),
+            inner: Box::new(Expr::Sequence(vec![note(1), note(4)])),
         });
         match e {
             Expr::Chord(c) => {
                 assert_eq!(c.kind, ChordKind::Major7);
-                assert!(matches!(*c.inner, Expr::Notes(_)));
+                assert!(matches!(*c.inner, Expr::Sequence(_)));
             }
             other => panic!("expected a chord, got {other:?}"),
         }
@@ -359,9 +371,10 @@ mod tests {
 
     #[test]
     fn context_stacks_pushes_around_an_inner_expression() {
+        // `tempo 60 { 1 - }`: tempo wraps a sequence of a note and a pause.
         let e = ctx(
             vec![Push::Tempo(60)],
-            Expr::Sequence(vec![Expr::Notes(vec![note(1), NoteEvent::Pause])]),
+            Expr::Sequence(vec![note(1), pause()]),
         );
         match e {
             Expr::Context(c) => {
@@ -389,14 +402,24 @@ mod tests {
 
     #[test]
     fn dorian_example_nests_contexts_right_associatively() {
-        // dorian F5 tempo 60 1/4 { 1 1 1 3 ... 1/2 1 }
+        // dorian F5 tempo 60 1/4 { 1 1 1 3 2 2 2 4 3 3 2 2 1/2 1 }
         // Each context wraps the next; the innermost is the brace sequence.
-        let run = Expr::Notes(vec![
+        // Inside the braces the trailing `1/2 1` is a duration context that
+        // eats the final note (a function takes exactly one following expr).
+        let inner = Expr::Sequence(vec![
+            note(1),
             note(1),
             note(1),
             note(3),
-            NoteEvent::Duration(Duration::new(1, 2)),
-            note(1),
+            note(2),
+            note(2),
+            note(2),
+            note(4),
+            note(3),
+            note(3),
+            note(2),
+            note(2),
+            ctx(vec![Push::Duration(Duration::new(1, 2))], note(1)),
         ]);
         let expr = ctx(
             vec![Push::Mode(mode_by_name("dorian").unwrap())],
@@ -404,7 +427,7 @@ mod tests {
                 vec![Push::Tonic(5), Push::Octave(5)],
                 ctx(
                     vec![Push::Tempo(60)],
-                    ctx(vec![Push::Duration(Duration::new(1, 4))], Expr::Sequence(vec![run.clone()])),
+                    ctx(vec![Push::Duration(Duration::new(1, 4))], inner.clone()),
                 ),
             ),
         );
@@ -422,17 +445,17 @@ mod tests {
         let Expr::Context(duration) = &*tempo.inner else { panic!("duration context") };
         assert_eq!(duration.pushes, vec![Push::Duration(Duration::new(1, 4))]);
 
-        assert_eq!(*duration.inner, Expr::Sequence(vec![run]));
+        assert_eq!(*duration.inner, inner);
     }
 
     #[test]
     fn concurrent_block_holds_independent_expressions() {
-        // [ 1 3 5 ] — one note run inside brackets.
-        let e = Expr::Concurrent(vec![Expr::Notes(vec![note(1), note(3), note(5)])]);
+        // [ 1 3 5 ] — three independent note literals, each on its own track.
+        let e = Expr::Concurrent(vec![note(1), note(3), note(5)]);
         match e {
             Expr::Concurrent(exprs) => {
-                assert_eq!(exprs.len(), 1);
-                assert!(matches!(exprs[0], Expr::Notes(_)));
+                assert_eq!(exprs.len(), 3);
+                assert!(matches!(exprs[0], Expr::Literal(_)));
             }
             other => panic!("expected concurrent, got {other:?}"),
         }
@@ -454,9 +477,9 @@ mod tests {
 
     #[test]
     fn mul_container_holds_top_level_expressions() {
-        let mul = Mul::new(vec![Expr::Notes(vec![note(1)])]);
+        let mul = Mul::new(vec![note(1)]);
         assert_eq!(mul.exprs().len(), 1);
-        assert!(matches!(mul.exprs()[0], Expr::Notes(_)));
+        assert!(matches!(mul.exprs()[0], Expr::Literal(_)));
         assert_eq!(Mul::default().exprs(), &[] as &[Expr]);
     }
 }

@@ -178,10 +178,10 @@ sketch below for extensibility — see the MUL-AST decision above):
 **Verify:** unit tests for AST construction (no parsing yet); exhaustive mode
 table test. — 17 tests, all green.
 
-### Step 6 — MUL parser (`mlc::mul::parser`, nom)
+### Step 6 — MUL parser (`mlc::mul::parser`, nom) ✅ done
 
 - Tokenizer/parser for: note tokens (`3`, `3b`, `A#4`, `1_3_5`, `-`),
-  durations (`1/4`, `1/2`, plain ints), context keywords (`tempo 60`,
+  durations (`1/4`, `1/2`), context keywords (`tempo 60`,
   `major`, `dorian`, `M7`, `I`, `ii`, ...), braces `{ }`, brackets `[ ]`.
 - Grammar rules from SPEC: most expressions take their operand as the final
   argument (`dorian F5 tempo 60 1/4 { ... }`); chords wrap the following
@@ -191,6 +191,12 @@ table test. — 17 tests, all green.
 **Verify:** parse all MUL examples in SPEC.md (dorian example, `G major { 1 3 5 }`,
 `[ 1 3 5 ]`, `1_3_5`, `M7 { 1 4 5 1 }`, the `[ C4 1/4 {...} C3 1/2 {...} ]`
 example); negative tests for malformed input.
+
+Shipped shape: durations are context expressions wrapping one following
+expression (`1/2 1`), not markers inside a note run; `Expr::Literal`
+(notes/chords/pauses) replaced the earlier `Expr::Notes` run. Parse errors
+are `String`s carrying a byte offset (line/column lands with Step 8).
+— 30 tests, all green.
 
 ### Step 7 — MUL → MIL (`mlc::mul_mil`)
 
