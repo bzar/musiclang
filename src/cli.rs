@@ -8,6 +8,9 @@
 //! and both switches together is an error. File extensions are not
 //! inspected. Default output names append the output extension to the
 //! input name (`song.mul` -> `song.mul.mid`); stdin compiles to stdout.
+//!
+//! Exit codes: 0 on success, 1 on compile or I/O errors (message on
+//! stderr), 2 on usage errors (clap).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -132,14 +135,24 @@ fn run(args: &Args) -> Result<(), String> {
     write_output(&plan.output, &output)
 }
 
-/// Compile dispatch. MUL jobs land in Steps 6-7 of plan.md.
+/// Compile dispatch: parse the input in the job's source format and produce
+/// the job's output bytes. All three jobs share the MIL middle stage; only
+/// the endpoints differ (Step 8 of plan.md lands the MUL front end here).
 fn compile(job: Job, input: &[u8]) -> Result<Vec<u8>, String> {
+    let text =
+        std::str::from_utf8(input).map_err(|e| format!("input is not valid UTF-8: {e}"))?;
     match job {
-        Job::MulToMil => todo!("Step 7: MUL -> MIL"),
-        Job::MulToMidi => todo!("Steps 6-7, then 4: MUL -> MIL -> MIDI"),
+        Job::MulToMil => {
+            let mul = crate::mul::parser::parse(text)?;
+            let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
+            Ok(crate::mil::emit::emit(&mil).into_bytes())
+        }
+        Job::MulToMidi => {
+            let mul = crate::mul::parser::parse(text)?;
+            let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
+            Ok(crate::mil_midi::compile(&mil).to_smf())
+        }
         Job::MilToMidi => {
-            let text =
-                std::str::from_utf8(input).map_err(|e| format!("input is not valid UTF-8: {e}"))?;
             let mil = crate::mil::parser::parse(text)?;
             Ok(crate::mil_midi::compile(&mil).to_smf())
         }

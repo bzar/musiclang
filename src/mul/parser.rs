@@ -30,7 +30,12 @@ pub fn parse(text: &str) -> Result<Mul, String> {
             }
             Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
                 let offset = text.len() - e.input.len();
-                return Err(format!("MUL parse error at byte {offset}"));
+                let end = (offset + 12).min(text.len());
+                let snippet = String::from_utf8_lossy(&text.as_bytes()[offset..end]);
+                return Err(format!(
+                    "MUL parse error at byte {offset} ({}): near `{snippet}`",
+                    crate::position(text, offset)
+                ));
             }
             Err(nom::Err::Incomplete(_)) => {
                 return Err("MUL parse error: unexpected end of input".to_string());

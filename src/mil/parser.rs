@@ -28,9 +28,8 @@ use super::{Mil, Mode, Note, PlayEvent, Stack, Statement, Value};
 
 /// Parse MIL text into a [`Mil`] program.
 pub fn parse(text: &str) -> Result<Mil, String> {
-    let input = text.as_bytes();
     let mut statements = Vec::new();
-    let mut rest = input;
+    let mut rest = text;
     loop {
         rest = skip_ws(rest);
         if rest.is_empty() {
@@ -41,84 +40,87 @@ pub fn parse(text: &str) -> Result<Mil, String> {
                 statements.push(stmt);
                 rest = next;
             }
-            Err(err) => return Err(parse_error(input, &err)),
+            Err(err) => return Err(parse_error(text, &err)),
         }
     }
 }
 
 /// Skip spaces, tabs and newlines.
-fn skip_ws(input: &[u8]) -> &[u8] {
-    let end = input
-        .iter()
-        .position(|&c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+fn skip_ws(input: &str) -> &str {
+    let idx = input
+        .char_indices()
+        .find(|(_, c)| !matches!(c, ' ' | '\t' | '\r' | '\n'))
+        .map(|(i, _)| i)
         .unwrap_or(input.len());
-    &input[end..]
+    &input[idx..]
 }
 
-fn parse_error(input: &[u8], err: &nom::Err<nom::error::Error<&[u8]>>) -> String {
+fn parse_error(text: &str, err: &nom::Err<nom::error::Error<&str>>) -> String {
     match err {
         nom::Err::Error(e) | nom::Err::Failure(e) => {
-            let offset = input.len() - e.input.len();
-            let end = (offset + 12).min(input.len());
-            let snippet = String::from_utf8_lossy(&input[offset..end]);
-            format!("MIL parse error at byte {offset} ({:?}): near `{snippet}`", e.code)
+            let offset = text.len() - e.input.len();
+            let end = (offset + 12).min(text.len());
+            let snippet = String::from_utf8_lossy(&text.as_bytes()[offset..end]);
+            format!(
+                "MIL parse error at byte {offset} ({}) ({:?}): near `{snippet}`",
+                crate::position(text, offset),
+                e.code
+            )
         }
         nom::Err::Incomplete(_) => "MIL parse error: unexpected end of input".to_string(),
     }
 }
 
-fn statement(input: &[u8]) -> IResult<&[u8], Statement> {
+fn statement(input: &str) -> IResult<&str, Statement> {
     alt((push, pop, play, sync)).parse(input)
 }
 
-fn push(input: &[u8]) -> IResult<&[u8], Statement> {
-    let (input, stack) = preceded(tag(&b"PUSH"[..]), preceded(multispace1, stack_name))
-        .parse(input)?;
+fn push(input: &str) -> IResult<&str, Statement> {
+    let (input, stack) = preceded(tag("PUSH"), preceded(multispace1, stack_name)).parse(input)?;
     let (input, value) = preceded(multispace1, stack_value(stack)).parse(input)?;
     Ok((input, Statement::Push(stack, value)))
 }
 
-fn pop(input: &[u8]) -> IResult<&[u8], Statement> {
-    let (input, stack) = preceded(tag(&b"POP"[..]), preceded(multispace1, stack_name))
-        .parse(input)?;
+fn pop(input: &str) -> IResult<&str, Statement> {
+    let (input, stack) = preceded(tag("POP"), preceded(multispace1, stack_name)).parse(input)?;
     Ok((input, Statement::Pop(stack)))
 }
 
-fn play(input: &[u8]) -> IResult<&[u8], Statement> {
+fn play(input: &str) -> IResult<&str, Statement> {
     let (input, events) = preceded(
-        tag(&b"PLAY"[..]),
+        tag("PLAY"),
         preceded(multispace1, separated_list1(multispace1, play_event)),
     )
     .parse(input)?;
     Ok((input, Statement::Play(events)))
 }
 
-fn sync(input: &[u8]) -> IResult<&[u8], Statement> {
+fn sync(input: &str) -> IResult<&str, Statement> {
     let (input, tracks) = preceded(
-        tag(&b"SYNC"[..]),
+        tag("SYNC"),
         preceded(multispace1, separated_list1(multispace1, map_res(decimal, dec::<u8>))),
     )
     .parse(input)?;
     Ok((input, Statement::Sync(tracks)))
 }
 
-fn stack_name(input: &[u8]) -> IResult<&[u8], Stack> {
+fn stack_name(input: &str) -> IResult<&str, Stack> {
     alt((
-        value(Stack::Mode, tag(&b"Mode"[..])),
-        value(Stack::Tonic, tag(&b"Tonic"[..])),
-        value(Stack::Octave, tag(&b"Octave"[..])),
-        value(Stack::Duration, tag(&b"Duration"[..])),
-        value(Stack::Tempo, tag(&b"Tempo"[..])),
-        value(Stack::Instrument, tag(&b"Instrument"[..])),
-        value(Stack::Track, tag(&b"Track"[..])),
+        value(Stack::Mode, tag("Mode")),
+        value(Stack::Tonic, tag("Tonic")),
+        value(Stack::Octave, tag("Octave")),
+        value(Stack::Duration, tag("Duration")),
+        value(Stack::Tempo, tag("Tempo")),
+        value(Stack::Instrument, tag("Instrument")),
+        value(Stack::Track, tag("Track")),
     ))
     .parse(input)
 }
 
 /// Value parser for a given stack. Mode and Tonic are hexadecimal in MIL
 /// text; the other stacks take decimal values.
-fn stack_value(stack: Stack) -> impl FnMut(&[u8]) -> IResult<&[u8], Value> {
-    move |input: &[u8]| match stack {
+fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
+    move |input: &str| match stack {
         Stack::Mode => map_res(hex_digits, mode_value).parse(input),
         Stack::Tonic => map_res(hex_digits, hex_tonic_value).parse(input),
         Stack::Octave => map_res(decimal, dec::<u8>).map(Value::Octave).parse(input),
@@ -129,17 +131,17 @@ fn stack_value(stack: Stack) -> impl FnMut(&[u8]) -> IResult<&[u8], Value> {
     }
 }
 
-fn play_event(input: &[u8]) -> IResult<&[u8], PlayEvent> {
+fn play_event(input: &str) -> IResult<&str, PlayEvent> {
     alt((
-        nom::combinator::map(tag(&b"-"[..]), |_| PlayEvent::Pause),
-        nom::combinator::map(separated_list1(tag(&b"_"[..]), note), PlayEvent::Notes),
+        nom::combinator::map(tag("-"), |_| PlayEvent::Pause),
+        nom::combinator::map(separated_list1(tag("_"), note), PlayEvent::Notes),
     ))
     .parse(input)
 }
 
-fn note(input: &[u8]) -> IResult<&[u8], Note> {
+fn note(input: &str) -> IResult<&str, Note> {
     let (input, degree) = map_res(decimal, dec::<i16>).parse(input)?;
-    let (input, adjustments) = many0(alt((value(1i8, tag(&b"#"[..])), value(-1i8, tag(&b"b"[..])))))
+    let (input, adjustments) = many0(alt((value(1i8, tag("#")), value(-1i8, tag("b")))))
         .parse(input)?;
     Ok((
         input,
@@ -150,31 +152,28 @@ fn note(input: &[u8]) -> IResult<&[u8], Note> {
     ))
 }
 
-fn decimal(input: &[u8]) -> IResult<&[u8], &[u8]> {
-    take_while1(|c: u8| c.is_ascii_digit()).parse(input)
+fn decimal(input: &str) -> IResult<&str, &str> {
+    take_while1(|c: char| c.is_ascii_digit()).parse(input)
 }
 
-fn hex_digits(input: &[u8]) -> IResult<&[u8], &[u8]> {
-    take_while1(|c: u8| c.is_ascii_hexdigit()).parse(input)
+fn hex_digits(input: &str) -> IResult<&str, &str> {
+    take_while1(|c: char| c.is_ascii_hexdigit()).parse(input)
 }
 
-fn dec<T: std::str::FromStr>(bytes: &[u8]) -> Result<T, String>
+fn dec<T: std::str::FromStr>(text: &str) -> Result<T, String>
 where
     T::Err: std::fmt::Display,
 {
-    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     text.parse::<T>().map_err(|e| e.to_string())
 }
 
-fn mode_value(bytes: &[u8]) -> Result<Value, String> {
-    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+fn mode_value(text: &str) -> Result<Value, String> {
     Mode::from_hex(text)
         .map(Value::Mode)
         .ok_or_else(|| "mode must have at least one digit".to_string())
 }
 
-fn hex_tonic_value(bytes: &[u8]) -> Result<Value, String> {
-    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+fn hex_tonic_value(text: &str) -> Result<Value, String> {
     u8::from_str_radix(text, 16)
         .map(Value::Tonic)
         .map_err(|e| e.to_string())

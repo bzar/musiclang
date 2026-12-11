@@ -224,7 +224,7 @@ of them emits one `PLAY` each (MIDI-identical to a folded run). Track
 allocation is monotonic (never freed), resolving the nested-bracket question
 below. — 21 tests, all green.
 
-### Step 8 — CLI wiring (`cli.rs`, `main.rs`)
+### Step 8 — CLI wiring (`cli.rs`, `main.rs`) ✅ done
 
 - Dispatch (switches only, per decisions): `--to-mil` → MUL→MIL text;
   `--from-mil` → MIL→MIDI; neither → MUL→MIL→MIDI; both → error.
@@ -238,6 +238,15 @@ below. — 21 tests, all green.
 function calls: `mlc --to-mil examples/twinkle.mul` matches golden MIL;
 `mlc --from-mil examples/twinkle.mil` produces a valid MIDI file;
 stdin/stdout paths work.
+
+Shipped shape: `compile()` in `cli.rs` dispatches all three jobs (the MUL
+front end lands here); both parsers now report the byte offset **plus**
+`line L, column C` via a shared `crate::position` helper, and the MUL parser
+gains a code snippet to match MIL. Exit codes are 0 (ok) / 1 (compile or I/O
+error, message on stderr) / 2 (clap usage). End-to-end tests in `tests/cli.rs`
+drive the real binary via `CARGO_BIN_EXE_mlc` against the new `examples/
+twinkle.*` fixtures (file I/O, stdin/stdout, default output naming, and the
+error paths). — 12 tests, all green.
 
 ### Step 9 — Polish
 
