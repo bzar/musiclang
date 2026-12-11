@@ -70,7 +70,8 @@ Decisions to make explicit during implementation:
   in-use tracks in the compiler state; assign the lowest free track ≥ 1.
 - **Chords**: `M`/`m`/`M7` and `I`–`VII`/`i`–`vii` map each degree `n` to chord
   tones `n, n+2, n+4[, n+6]` (0-based), emitted as `_`-joined notes in one PLAY
-  (same start time, multiple simultaneous MIDI notes).
+  (same start time, multiple simultaneous MIDI notes). Minor flattens the
+  third: `m` → `n, n+2b, n+4` (e.g. `m 1` → `0_2b_4`) — user DECISION, Step 7.
 - **CLI job selection**: fully explicit switches, no extension detection.
   `--to-mil` = MUL → MIL, `--from-mil` = MIL → MIDI, neither = MUL → MIDI,
   both together = error. Default output name **appends** the output extension
@@ -198,7 +199,7 @@ expression (`1/2 1`), not markers inside a note run; `Expr::Literal`
 are `String`s carrying a byte offset (line/column lands with Step 8).
 — 30 tests, all green.
 
-### Step 7 — MUL → MIL (`mlc::mul_mil`)
+### Step 7 — MUL → MIL (`mlc::mul_mil`) ✅ done
 
 - Sans-io compile: `&Mul -> Vec<Statement>`.
 - Wrapping expressions emit `PUSH` before and matching `POP`s after (reverse
@@ -214,6 +215,14 @@ are `String`s carrying a byte offset (line/column lands with Step 8).
 **Verify:** golden tests reproducing **every** MIL output block in SPEC.md
 byte-for-byte (modulo whitespace): dorian example, `G major` example, bracket
 example, `1_3_5`, `M7 { 1 4 5 1 }`.
+
+Shipped shape: `compile(&Mul) -> Vec<Statement>` with a small compiler state
+(statically known current track + allocated tracks). Chords expand *after*
+compilation (each played note gains its chord tones; pauses pass through).
+Only adjacent literals fold into one `PLAY` — chords are functions, so a run
+of them emits one `PLAY` each (MIDI-identical to a folded run). Track
+allocation is monotonic (never freed), resolving the nested-bracket question
+below. — 21 tests, all green.
 
 ### Step 8 — CLI wiring (`cli.rs`, `main.rs`)
 
@@ -254,7 +263,11 @@ fixtures to MIDI and inspects output (bytes/tool).
 ## Risks / open questions
 
 - **SPEC ambiguities** to resolve while implementing (decide, then document here):
-  - Exact track-allocation policy for nested `[ ]` blocks (Step 7).
+  - Resolved (Step 7): track allocation is monotonic — each `[ ]` expression
+    gets the lowest free track ≥ 1 and tracks are never freed, so a reused
+    track can never drag the current position forward via the leading `SYNC`.
+    Nested brackets `SYNC` against the track they were allocated (their
+    statically known current track).
 - Resolved: wmidi has no SMF file writing → hand-rolled container + wmidi
   message encoding (Step 4); MIL `PLAY` may mix pauses and chords (yes);
   velocity fixed at 100.
