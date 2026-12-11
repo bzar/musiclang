@@ -92,6 +92,9 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
             out
         }
         Expr::Context(ctx) => compile_context(ctx, state),
+        // Invariant (functions-plan.md 1.2): `let` bodies are substituted at
+        // parse time, so a parameter reference never reaches the compiler.
+        Expr::Ref(name) => unreachable!("unsubstituted `let` parameter reference `{name}`"),
     }
 }
 
@@ -328,6 +331,55 @@ SYNC 0 1 2 3
         assert_eq!(
             compile_to_text("M7 { 1 4 5 1 }"),
             "PLAY 0_2_4_6 3_5_7_9 4_6_8_10 0_2_4_6\n"
+        );
+    }
+
+    // -- `let` sugar (Step 1 of functions-plan.md) ----------------------------
+
+    #[test]
+    fn golden_let_constant() {
+        assert_eq!(compile_to_text("let q = { 1 3 5 }\nq"), "PLAY 0 2 4\n");
+    }
+
+    #[test]
+    fn golden_let_function_matches_hand_written() {
+        // `let f a = M7 a` + `f { 1 4 5 1 }` is byte-identical to the
+        // hand-written `M7 { 1 4 5 1 }` golden.
+        assert_eq!(
+            compile_to_text("let f a = M7 a\nf { 1 4 5 1 }"),
+            compile_to_text("M7 { 1 4 5 1 }")
+        );
+        assert_eq!(
+            compile_to_text("let f a = M7 a\nf { 1 4 5 1 }"),
+            "PLAY 0_2_4_6 3_5_7_9 4_6_8_10 0_2_4_6\n"
+        );
+    }
+
+    #[test]
+    fn let_sugar_matches_hand_written_for_every_head_form() {
+        // Acceptance (functions-plan.md Step 1): sugar compiles to identical
+        // MIL as its hand-written equivalent for every built-in head form.
+        for (sugar, plain) in [
+            ("let f a = dorian a\nf 1", "dorian 1"),
+            ("let f a = M a\nf 1", "M 1"),
+            ("let f a = m a\nf 1", "m 1"),
+            ("let f a = M7 a\nf 1", "M7 1"),
+            ("let f a = F5 a\nf 1", "F5 1"),
+            ("let f a = 1/4 a\nf 1", "1/4 1"),
+            ("let f a = tempo 60 a\nf 1", "tempo 60 1"),
+        ] {
+            assert_eq!(compile_to_text(sugar), compile_to_text(plain), "{sugar}");
+        }
+    }
+
+    #[test]
+    fn let_substitution_changes_folding_boundaries() {
+        // A brace sequence flushes the pending run: `{ 1 c 3 }` with
+        // `c = { 1 3 5 }` compiles to three PLAYs, not one folded run
+        // (functions-plan.md 1.2, pinned).
+        assert_eq!(
+            compile_to_text("let c = { 1 3 5 }\n{ 1 c 3 }"),
+            "PLAY 0\nPLAY 0 2 4\nPLAY 2\n"
         );
     }
 
@@ -648,6 +700,12 @@ SYNC 0 1 2
             "M7 { 1 4 5 1 }",
             "1_3_5 M7 { 1 4 5 1 } m 2",
             "[ C4 1/4 { 1 - } C3 1/2 { I ii } ]",
+            // `let`-containing programs (functions-plan.md Step 1).
+            "let q = { 1 3 5 }\nq",
+            "let c = 1\nc 2",
+            "let f a = dorian a\nf { 1 2 }",
+            "let f a = M [ 1 2 ]\nf 1",
+            "let f a = tempo 60 1/4 a\nf { 1 2 3 }",
         ] {
             assert_balanced(text);
         }

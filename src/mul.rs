@@ -48,12 +48,14 @@ impl Mul {
 
 /// A MUL expression. Each expression evaluates to zero or more MIL statements.
 ///
-/// There are four kinds of expression:
+/// There are four kinds of expression, plus transient `let` sugar:
 /// - **Literals** ([`Expr::Literal`]): notes, chords, and pauses — the leaves.
 /// - **Sequences** ([`Expr::Sequence`]): `{ ... }`, a run of expressions.
 /// - **Parallels** ([`Expr::Concurrent`]): `[ ... ]`, concurrent tracks.
 /// - **Functions** ([`Expr::Chord`], [`Expr::Context`]): a head wrapping a
 ///   following expression (chord expansion or stack pushes).
+/// - **Parameter references** ([`Expr::Ref`]): `let`-sugar, substituted away
+///   at parse time; never reaches the compiler.
 ///
 /// A function eats exactly one following expression; to wrap several, group
 /// them in a sequence (`dorian { 1 3 5 }`, not `dorian 1 3 5`). Adjacent
@@ -72,6 +74,12 @@ pub enum Expr {
     /// A context expression (mode, tonic, tempo, duration, ...) that pushes
     /// stack values, wraps an inner expression, then pops them.
     Context(Context),
+    /// A reference to a `let` parameter — **transient sugar** (Step 1 of
+    /// `functions-plan.md`): it exists only inside unapplied function bodies,
+    /// between parsing and parse-time substitution, and must never reach the
+    /// compiler. References resolve against the lexical scope, so parameters
+    /// shadow outer names without capture.
+    Ref(String),
 }
 
 /// A chord expression: a chord quality applied to an inner expression.

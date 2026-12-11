@@ -5,10 +5,26 @@
 //! of characters that are neither whitespace nor structural. The expression
 //! parser reads one token, classifies it, and — if it is a function head —
 //! recursively reads the single expression it wraps.
+//!
+//! # `let` definitions (Step 1 of `functions-plan.md`)
+//!
+//! Top-level `let NAME PARAM* "=" expr` items define constants and functions
+//! as pure syntactic sugar: bodies are recorded in a lexical [`Scope`] and
+//! cloned with parse-time substitution at use sites (decision 1: substitution,
+//! not evaluation). Word resolution order (1.2): a parameter of the binding
+//! being defined (`Expr::Ref`, deferred), then a name in scope, then a
+//! built-in, else an unknown-word error. A binding enters scope only after
+//! its body parses (define-before-use, no recursion), and duplicate names are
+//! rejected. The final [`Mul`] AST never contains [`Expr::Ref`] nodes.
+//!
+//! Errors carry a message (nom 8 dropped `VerboseError`, so the parser uses
+//! its own [`MulErr`] error type); positions are rendered via
+//! [`crate::position`] in [`parse`].
 
 use nom::{
     IResult, Parser,
     bytes::complete::{tag, take_while1},
+    error::{ErrorKind, ParseError},
 };
 
 use crate::mil::Mode;
@@ -18,31 +34,257 @@ use super::{
     mode_by_name,
 };
 
+/// Result of a MUL parse function: the remaining input and the parsed value,
+/// or a [`MulErr`].
+type PResult<'a, T> = IResult<&'a str, T, MulErr<'a>>;
+
+/// A MUL parse error: the remaining input at the failure position plus a
+/// human-readable message.
+///
+/// `input` is always a suffix of the source text, so the byte offset is
+/// `text.len() - input.len()` (see [`format_error`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MulErr<'a> {
+    /// The remaining input at the error position.
+    pub input: &'a str,
+    /// Human-readable message.
+    pub message: String,
+}
+
+impl<'a> MulErr<'a> {
+    /// An error at `input` with the given message.
+    pub fn new(input: &'a str, message: impl Into<String>) -> MulErr<'a> {
+        MulErr {
+            input,
+            message: message.into(),
+        }
+    }
+}
+
+impl<'a> ParseError<&'a str> for MulErr<'a> {
+    fn from_error_kind(input: &'a str, kind: ErrorKind) -> Self {
+        // The only nom combinators used are `tag` (structural characters,
+        // always present where they are called) and `take_while1` (`word`,
+        // which fails at end of input or on a stray closer).
+        let message = match kind {
+            ErrorKind::TakeWhile1 => "expected an expression",
+            _ => "unexpected input",
+        };
+        MulErr::new(input, message)
+    }
+
+    fn append(_input: &'a str, _kind: ErrorKind, other: Self) -> Self {
+        other
+    }
+}
+
 /// Parse MUL text into a [`Mul`] program.
 pub fn parse(text: &str) -> Result<Mul, String> {
+    let mut scope = Scope::default();
+    let exprs = parse_inner(text, &mut scope)?;
+    Ok(Mul::new(exprs))
+}
+
+/// The built-in prelude (Step 3 of `functions-plan.md`): `let` definitions
+/// loaded before every user file. Empty until the prelude lands.
+const PRELUDE: &str = "";
+
+/// Parse MUL text with the prelude loaded: the prelude's `let` definitions
+/// seed the scope, then the user text is parsed against it. Redefining a
+/// prelude name is an error.
+pub fn parse_with_prelude(text: &str) -> Result<Mul, String> {
+    let mut scope = Scope::default();
+    parse_inner(PRELUDE, &mut scope).map_err(|e| format!("prelude: {e}"))?;
+    let exprs = parse_inner(text, &mut scope)?;
+    Ok(Mul::new(exprs))
+}
+
+/// The top-level loop: `let` items define bindings and emit nothing;
+/// everything else is parsed as an expression. `scope` accumulates the
+/// definitions (shared by [`parse`] and [`parse_with_prelude`]).
+fn parse_inner(text: &str, scope: &mut Scope) -> Result<Vec<Expr>, String> {
     let mut exprs = Vec::new();
     let mut rest = skip_ws(text);
     while !rest.is_empty() {
-        match expr(rest) {
-            Ok((next, e)) => {
-                exprs.push(e);
-                rest = skip_ws(next);
+        // A `let` item starts with the reserved word `let` (a whole word);
+        // anything else is an expression.
+        if matches!(word(rest), Ok((_, "let"))) {
+            match let_item(rest, scope) {
+                Ok((next, ())) => rest = skip_ws(next),
+                Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
+                    return Err(format_error(text, e));
+                }
+                Err(nom::Err::Incomplete(_)) => {
+                    return Err("MUL parse error: unexpected end of input".to_string());
+                }
             }
-            Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
-                let offset = text.len() - e.input.len();
-                let end = (offset + 12).min(text.len());
-                let snippet = String::from_utf8_lossy(&text.as_bytes()[offset..end]);
-                return Err(format!(
-                    "MUL parse error at byte {offset} ({}): near `{snippet}`",
-                    crate::position(text, offset)
-                ));
-            }
-            Err(nom::Err::Incomplete(_)) => {
-                return Err("MUL parse error: unexpected end of input".to_string());
+        } else {
+            match expr(rest, scope, &[]) {
+                Ok((next, e)) => {
+                    exprs.push(e);
+                    rest = skip_ws(next);
+                }
+                Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
+                    return Err(format_error(text, e));
+                }
+                Err(nom::Err::Incomplete(_)) => {
+                    return Err("MUL parse error: unexpected end of input".to_string());
+                }
             }
         }
     }
-    Ok(Mul::new(exprs))
+    Ok(exprs)
+}
+
+/// Format a parse error with its byte offset, line/column, and a snippet.
+fn format_error(text: &str, e: MulErr<'_>) -> String {
+    let offset = text.len() - e.input.len();
+    let end = (offset + 12).min(text.len());
+    let snippet = String::from_utf8_lossy(&text.as_bytes()[offset..end]);
+    let position = crate::position(text, offset);
+    if snippet.is_empty() {
+        format!(
+            "MUL parse error at byte {offset} ({position}): {}",
+            e.message
+        )
+    } else {
+        format!(
+            "MUL parse error at byte {offset} ({position}): {} near `{snippet}`",
+            e.message
+        )
+    }
+}
+
+/// A `let` binding: a name, its parameters, and its fully-resolved body.
+struct Binding {
+    /// The defined name.
+    name: String,
+    /// Parameter names in definition order (empty for a constant).
+    params: Vec<String>,
+    /// The parsed body. A constant's body contains no [`Expr::Ref`]s; a
+    /// function's body contains only `Expr::Ref`s to its own parameters
+    /// (invariants in functions-plan.md 1.2).
+    body: Expr,
+}
+
+/// Lexical scope of `let` definitions, threaded through every parse function.
+/// The binding being defined enters scope only after its body parses.
+#[derive(Default)]
+struct Scope {
+    bindings: Vec<Binding>,
+}
+
+impl Scope {
+    /// The binding for `name`, if defined (duplicates are rejected at
+    /// definition time, so at most one matches).
+    fn lookup(&self, name: &str) -> Option<&Binding> {
+        self.bindings.iter().find(|b| b.name == name)
+    }
+
+    /// Record a definition. Callers check [`Scope::lookup`] first, so
+    /// duplicates cannot reach this.
+    fn define(&mut self, binding: Binding) {
+        self.bindings.push(binding);
+    }
+}
+
+/// Clone `body`, replacing each `Expr::Ref(p)` with the argument bound to
+/// parameter `p` (structural substitution — functions-plan.md decision 1).
+fn substitute(body: &Expr, params: &[String], args: &[Expr]) -> Expr {
+    match body {
+        Expr::Ref(name) => match params.iter().position(|p| p == name) {
+            Some(i) => args[i].clone(),
+            // Invariant (functions-plan.md 1.2): stored bodies only contain
+            // `Ref`s to their own parameters.
+            None => unreachable!("`{name}` is not a parameter of the applied binding"),
+        },
+        Expr::Sequence(exprs) => {
+            Expr::Sequence(exprs.iter().map(|e| substitute(e, params, args)).collect())
+        }
+        Expr::Concurrent(exprs) => {
+            Expr::Concurrent(exprs.iter().map(|e| substitute(e, params, args)).collect())
+        }
+        Expr::Chord(chord) => Expr::Chord(Chord {
+            kind: chord.kind,
+            inner: Box::new(substitute(&chord.inner, params, args)),
+        }),
+        Expr::Context(ctx) => Expr::Context(Context {
+            pushes: ctx.pushes.clone(),
+            inner: Box::new(substitute(&ctx.inner, params, args)),
+        }),
+        Expr::Literal(_) => body.clone(),
+    }
+}
+
+/// Parse a `let` item: `let NAME PARAM* "=" expr` (grammar in
+/// functions-plan.md 1.1). The body is one expression, parsed with the
+/// parameters in scope; the binding enters scope only afterwards
+/// (define-before-use, no recursion). The item itself emits nothing.
+fn let_item<'a>(input: &'a str, scope: &mut Scope) -> PResult<'a, ()> {
+    // The reserved word `let` (peeked by the caller).
+    let (input, _) = word(input)?;
+    // The defined name.
+    let name_start = skip_ws(input);
+    let (input, name) = match word(name_start) {
+        Ok(ok) => ok,
+        Err(_) => {
+            return Err(nom::Err::Failure(MulErr::new(
+                name_start,
+                "`let` expects a name",
+            )));
+        }
+    };
+    validate_name(name, name_start)?;
+    if scope.lookup(name).is_some() {
+        return Err(nom::Err::Failure(MulErr::new(
+            name_start,
+            format!("`{name}` is already defined"),
+        )));
+    }
+    // Parameters up to `=`.
+    let mut params = Vec::new();
+    let mut rest = skip_ws(input);
+    loop {
+        if let Some(after) = rest.strip_prefix('=') {
+            rest = after;
+            break;
+        }
+        match word(rest) {
+            Ok((next, p)) => {
+                validate_name(p, rest)?;
+                params.push(p.to_string());
+                rest = skip_ws(next);
+            }
+            Err(_) => return Err(nom::Err::Failure(MulErr::new(rest, "`let` expects `=`"))),
+        }
+    }
+    // The body, with the parameters in scope (they shadow all outer names).
+    let (rest, body) = expr(rest, scope, &params)?;
+    scope.define(Binding {
+        name: name.to_string(),
+        params,
+        body,
+    });
+    Ok((rest, ()))
+}
+
+/// Validate a `let` name or parameter: it must start with an ASCII letter or
+/// `_`, and `let` is reserved (`=` cannot start a word, so it is invalid
+/// automatically). Names are case-sensitive.
+fn validate_name<'a>(name: &str, at: &'a str) -> Result<(), nom::Err<MulErr<'a>>> {
+    let valid = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name != "let";
+    if valid {
+        Ok(())
+    } else {
+        Err(nom::Err::Failure(MulErr::new(
+            at,
+            format!("invalid name `{name}`"),
+        )))
+    }
 }
 
 /// Skip leading whitespace (spaces, tabs, newlines, ...).
@@ -55,21 +297,23 @@ fn skip_ws(input: &str) -> &str {
     &input[idx..]
 }
 
-/// Parse one expression.
-fn expr(input: &str) -> IResult<&str, Expr> {
+/// Parse one expression. `scope` holds the `let` bindings in scope; `params`
+/// are the parameters of the binding whose body is being parsed (empty at the
+/// top level).
+fn expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a, Expr> {
     let input = skip_ws(input);
     if input.starts_with('{') {
-        sequence(input)
+        sequence(input, scope, params)
     } else if input.starts_with('[') {
-        concurrent(input)
+        concurrent(input, scope, params)
     } else {
-        word_expr(input)
+        word_expr(input, scope, params)
     }
 }
 
 /// Parse a `{ ... }` sequence of expressions.
-fn sequence(input: &str) -> IResult<&str, Expr> {
-    let (input, _) = tag("{")(input)?;
+fn sequence<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a, Expr> {
+    let (input, _) = tag::<&str, &'a str, MulErr<'a>>("{")(input)?;
     let mut exprs = Vec::new();
     let mut rest = input;
     loop {
@@ -78,7 +322,7 @@ fn sequence(input: &str) -> IResult<&str, Expr> {
             rest = after;
             break;
         }
-        match expr(rest) {
+        match expr(rest, scope, params) {
             Ok((next, e)) => {
                 exprs.push(e);
                 rest = next;
@@ -90,8 +334,8 @@ fn sequence(input: &str) -> IResult<&str, Expr> {
 }
 
 /// Parse a `[ ... ]` concurrent block; each expression gets its own track.
-fn concurrent(input: &str) -> IResult<&str, Expr> {
-    let (input, _) = tag("[")(input)?;
+fn concurrent<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a, Expr> {
+    let (input, _) = tag::<&str, &'a str, MulErr<'a>>("[")(input)?;
     let mut exprs = Vec::new();
     let mut rest = input;
     loop {
@@ -100,7 +344,7 @@ fn concurrent(input: &str) -> IResult<&str, Expr> {
             rest = after;
             break;
         }
-        match expr(rest) {
+        match expr(rest, scope, params) {
             Ok((next, e)) => {
                 exprs.push(e);
                 rest = next;
@@ -112,20 +356,41 @@ fn concurrent(input: &str) -> IResult<&str, Expr> {
 }
 
 /// Read a word token and turn it into an expression.
-fn word_expr(input: &str) -> IResult<&str, Expr> {
+///
+/// Resolution order (functions-plan.md 1.2): a parameter of the binding being
+/// defined, then a `let` binding in scope, then a built-in word, else an
+/// unknown-word error.
+fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a, Expr> {
     let word_start = input;
     let (input, w) = word(input)?;
+    if w == "let" {
+        return Err(nom::Err::Failure(MulErr::new(
+            word_start,
+            "`let` is only allowed at the top level",
+        )));
+    }
+    // 1. Parameter of the binding currently being defined: emit a deferred
+    //    reference (the argument is unknown until the call site). Parameters
+    //    are leaves, not heads: they never consume a following expression.
+    if params.iter().any(|p| p == w) {
+        return Ok((input, Expr::Ref(w.to_string())));
+    }
+    // 2. A `let` binding in scope.
+    if let Some(binding) = scope.lookup(w) {
+        return apply_binding(w, binding, input, scope, params, word_start);
+    }
+    // 3. Built-in word.
     match classify_word(w) {
         Some(WordKind::Note(tok)) => Ok((input, note_expr(tok))),
         Some(WordKind::ChordNotes(toks)) => Ok((input, notes_expr(toks))),
         Some(WordKind::Degree(deg, minor)) => Ok((input, degree_expr(deg, minor))),
         Some(WordKind::Pause) => Ok((input, pause_expr())),
         Some(WordKind::Mode(mode)) => {
-            let (input, inner) = expr(input)?;
+            let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Mode(mode)], inner)))
         }
         Some(WordKind::ChordName(kind)) => {
-            let (input, inner) = expr(input)?;
+            let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, chord_expr(kind, inner)))
         }
         Some(WordKind::Tempo) => {
@@ -135,17 +400,17 @@ fn word_expr(input: &str) -> IResult<&str, Expr> {
             let tempo: u16 = match num.parse() {
                 Ok(t) => t,
                 Err(_) => {
-                    return Err(nom::Err::Failure(nom::error::Error::new(
+                    return Err(nom::Err::Failure(MulErr::new(
                         tempo_start,
-                        nom::error::ErrorKind::Fail,
+                        "`tempo` expects a number",
                     )));
                 }
             };
-            let (input, inner) = expr(input)?;
+            let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Tempo(tempo)], inner)))
         }
         Some(WordKind::Duration(dur)) => {
-            let (input, inner) = expr(input)?;
+            let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Duration(dur)], inner)))
         }
         Some(WordKind::Pitch { tonic, octave }) => {
@@ -153,20 +418,81 @@ fn word_expr(input: &str) -> IResult<&str, Expr> {
             if let Some(oct) = octave {
                 pushes.push(Push::Octave(oct));
             }
-            let (input, inner) = expr(input)?;
+            let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(pushes, inner)))
         }
-        _ => Err(nom::Err::Failure(nom::error::Error::new(
+        // 4. Unknown word.
+        None => Err(nom::Err::Failure(MulErr::new(
             word_start,
-            nom::error::ErrorKind::Fail,
+            format!("unknown word `{w}`"),
         ))),
     }
 }
 
+/// Parse the single expression a built-in head wraps. A missing or malformed
+/// expression is an unrecoverable failure with a readable message, so a
+/// call-site arity check (see [`apply_binding`]) never swallows it as a
+/// missing argument.
+fn head_arg<'a>(input: &'a str, scope: &Scope, params: &[String], head: &str) -> PResult<'a, Expr> {
+    match expr(input, scope, params) {
+        Ok(ok) => Ok(ok),
+        Err(nom::Err::Failure(e)) => Err(nom::Err::Failure(e)),
+        Err(_) => Err(nom::Err::Failure(MulErr::new(
+            input,
+            format!("`{head}` expects an expression"),
+        ))),
+    }
+}
+
+/// Apply a scope binding: a constant (arity 0) clones its body in place —
+/// constant references never consume a following expression; a function
+/// (arity n >= 1) parses the next n expressions as arguments and substitutes
+/// them through a clone of the body (decision 3: one expression per
+/// parameter; `foo 1 3` with `foo` arity 1 means argument `1`, then `3` is a
+/// separate expression).
+fn apply_binding<'a>(
+    name: &str,
+    binding: &Binding,
+    input: &'a str,
+    scope: &Scope,
+    params: &[String],
+    word_start: &'a str,
+) -> PResult<'a, Expr> {
+    if binding.params.is_empty() {
+        return Ok((input, binding.body.clone()));
+    }
+    let mut args = Vec::with_capacity(binding.params.len());
+    let mut rest = input;
+    for _ in 0..binding.params.len() {
+        match expr(rest, scope, params) {
+            Ok((next, e)) => {
+                args.push(e);
+                rest = next;
+            }
+            // A real error inside an argument (unknown word, `let` in a
+            // block, ...) propagates; only a missing expression becomes an
+            // arity error.
+            Err(nom::Err::Failure(e)) => return Err(nom::Err::Failure(e)),
+            Err(_) => {
+                let n = binding.params.len();
+                let plural = if n == 1 { "" } else { "s" };
+                return Err(nom::Err::Failure(MulErr::new(
+                    word_start,
+                    format!("`{name}` expects {n} argument{plural}"),
+                )));
+            }
+        }
+    }
+    Ok((rest, substitute(&binding.body, &binding.params, &args)))
+}
+
 /// Read one word: the longest run of characters that are neither whitespace
 /// nor a structural character.
-fn word(input: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| !c.is_whitespace() && !matches!(c, '{' | '}' | '[' | ']')).parse(input)
+fn word<'a>(input: &'a str) -> PResult<'a, &'a str> {
+    take_while1::<_, &'a str, MulErr<'a>>(|c: char| {
+        !c.is_whitespace() && !matches!(c, '{' | '}' | '[' | ']')
+    })
+    .parse(input)
 }
 
 /// The kind of a word token.
@@ -800,6 +1126,226 @@ G major {
         assert!(parse("1/4/5 1").is_err()); // more than one `/`
         assert!(parse("1/ 1").is_err()); // empty denominator
         assert!(parse("/4 1").is_err()); // empty numerator
+    }
+
+    // -- `let` definitions (Step 1 of functions-plan.md) --------------------
+
+    #[test]
+    fn let_items_emit_nothing() {
+        // A file of only `let`s has no music expressions.
+        assert!(parse("let q = { 1 3 5 }").unwrap().exprs().is_empty());
+    }
+
+    #[test]
+    fn let_constant_substitutes_in_place() {
+        let mul = parse("let q = { 1 3 5 }\nq").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])]
+        );
+    }
+
+    #[test]
+    fn let_constants_do_not_eat_following_expressions() {
+        // `let c = 1` then `c 2`: the constant reference never consumes; both
+        // literals are ordinary siblings.
+        let mul = parse("let c = 1\nc 2").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0), note(2, 0)]);
+    }
+
+    #[test]
+    fn let_function_applies_its_argument() {
+        let mul = parse("let f a = M7 a\nf 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Chord(Chord {
+                kind: ChordKind::Major7,
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn let_function_arity_two_reuses_parameters() {
+        let mul = parse("let g a b = { a b a }\ng 1 2").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![note(1, 0), note(2, 0), note(1, 0)])]
+        );
+    }
+
+    #[test]
+    fn let_parameter_inside_nested_heads() {
+        // `let f a = dorian M7 a` + `f 1`: the parameter lands inside two
+        // nested built-in heads.
+        let mul = parse("let f a = dorian M7 a\nf 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+                inner: Box::new(Expr::Chord(Chord {
+                    kind: ChordKind::Major7,
+                    inner: Box::new(note(1, 0)),
+                })),
+            })]
+        );
+    }
+
+    #[test]
+    fn let_head_shaped_bodies() {
+        // `let f a = dorian a` + `f { 1 3 }`.
+        let mul = parse("let f a = dorian a\nf { 1 3 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+                inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0)])),
+            })]
+        );
+        // `let f a = M7 a` + `f 1`.
+        let mul = parse("let f a = M7 a\nf 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Chord(Chord {
+                kind: ChordKind::Major7,
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn eta_expansion_aliases_a_function() {
+        // `let g a = f a` is the alias form (`let g = f` errors below).
+        let mul = parse("let f a = M a\nlet g a = f a\ng 2").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Chord(Chord {
+                kind: ChordKind::Major,
+                inner: Box::new(note(2, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn let_higher_order_alias_errors() {
+        // No higher-order functions: `f` wants an argument, so `let g = f`
+        // fails to parse. Alias via eta-expansion instead.
+        assert!(parse("let f a = M a\nlet g = f\n").is_err());
+    }
+
+    #[test]
+    fn let_params_shadow_outer_lets() {
+        // `let x = { 1 }; let f x = { x 2 }; f { 3 }`: the parameter shadows
+        // the outer `x` (no capture); the argument `{ 3 }` substitutes
+        // structurally, so the body is `{ { 3 } 2 }`.
+        let mul = parse("let x = { 1 }\nlet f x = { x 2 }\nf { 3 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![
+                Expr::Sequence(vec![note(3, 0)]),
+                note(2, 0),
+            ])]
+        );
+    }
+
+    #[test]
+    fn let_inner_application_resolves_eagerly() {
+        // `let g a = { f a }` with `f` arity 1 stores `f`'s body with
+        // `Ref(a)` spliced in; `g { 3 }` substitutes `{ 3 }` through it.
+        let mul = parse("let f b = dorian b\nlet g a = { f a }\ng { 3 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![Expr::Context(Context {
+                pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+                inner: Box::new(Expr::Sequence(vec![note(3, 0)])),
+            })])]
+        );
+    }
+
+    #[test]
+    fn let_parameters_are_leaves_not_heads() {
+        // Grammar 1.1: a `let` body is one expression, so `let f a = a 1`
+        // has body `Ref(a)` and `1` is a separate top-level expression —
+        // `a` does not apply to `1`.
+        let mul = parse("let f a = a 1").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0)]);
+        // Applying `f` substitutes its parameter: `f 2` plays `2`.
+        let mul = parse("let f a = a 1\nf 2").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0), note(2, 0)]);
+    }
+
+    #[test]
+    fn rejects_malformed_let_items() {
+        assert!(parse("let x").is_err()); // no `=`
+        assert!(parse("let x y").is_err()); // no `=`
+        assert!(parse("let let = 1").is_err()); // `let` is reserved
+        assert!(parse("let = 1").is_err()); // `=` is not a name
+        assert!(parse("let 3 = 1").is_err()); // names start with a letter or `_`
+        assert!(parse("let x = 1\nlet x = 2").is_err()); // duplicate
+    }
+
+    #[test]
+    fn rejects_let_inside_blocks() {
+        // Top-level `let` only (v1).
+        assert!(parse("{ let x = 1 }").is_err());
+        assert!(parse("[ let x = 1 ]").is_err());
+    }
+
+    #[test]
+    fn rejects_arity_mismatch() {
+        // `f` arity 2 called with one argument.
+        assert!(parse("let f a b = { a b }\nf 1").is_err());
+    }
+
+    #[test]
+    fn rejects_recursive_let() {
+        // Define-before-use: an unclassifiable name inside its own body is
+        // an unknown word. (`xy` is not a pitch letter, chord, mode, ...)
+        assert!(parse("let xy a = { xy a }").is_err());
+        // Note: single letters that are pitch names (`f`, `g`, `c`, ...) or
+        // chord names (`m`, `M`) classify as built-ins instead, so they do
+        // not error as recursion — `let f a = { f a }` parses with `f` as
+        // the pitch F (tonic 5) inside the body.
+        let mul = parse("let f a = { f a }").unwrap();
+        assert!(mul.exprs().is_empty());
+        let err = parse("let xy a = { xy a }").unwrap_err();
+        assert!(err.contains("unknown word `xy`"), "{err}");
+    }
+
+    #[test]
+    fn let_errors_carry_messages_and_positions() {
+        let err = parse("1\nlet x").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("`let` expects `=`"), "{err}");
+
+        let err = parse("let let = 1").unwrap_err();
+        assert!(err.contains("invalid name `let`"), "{err}");
+
+        let err = parse("let x = 1\nlet x = 2").unwrap_err();
+        assert!(err.contains("already defined"), "{err}");
+
+        let err = parse("let f a b = { a b }\nf 1").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("`f` expects 2 arguments"), "{err}");
+
+        let err = parse("{ let x = 1 }").unwrap_err();
+        assert!(err.contains("top level"), "{err}");
+
+        let err = parse("xyz").unwrap_err();
+        assert!(err.contains("unknown word `xyz`"), "{err}");
+    }
+
+    #[test]
+    fn parse_with_prelude_matches_parse_while_the_prelude_is_empty() {
+        // The prelude lands in Step 3; until then, loading it is a no-op.
+        assert!(parse_with_prelude("").unwrap().exprs().is_empty());
+        let text = "let q = { 1 3 5 }\nq";
+        assert_eq!(
+            parse_with_prelude(text).unwrap().exprs(),
+            parse(text).unwrap().exprs()
+        );
+        // User duplicates still error against the shared scope.
+        assert!(parse_with_prelude("let x = 1\nlet x = 2").is_err());
     }
 
     fn major(deg: u16) -> Expr {
