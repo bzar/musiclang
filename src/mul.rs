@@ -35,10 +35,12 @@ pub mod parser;
 pub struct Mul(Vec<Expr>);
 
 impl Mul {
+    /// A program from its top-level expressions.
     pub fn new(exprs: Vec<Expr>) -> Mul {
         Mul(exprs)
     }
 
+    /// The top-level expressions.
     pub fn exprs(&self) -> &[Expr] {
         &self.0
     }
@@ -80,7 +82,9 @@ pub enum Expr {
 /// the matching degree, e.g. `I` ≡ `M 1`, `ii` ≡ `m 2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chord {
+    /// The chord quality applied to the inner expression.
     pub kind: ChordKind,
+    /// The wrapped expression whose played notes gain the chord tones.
     pub inner: Box<Expr>,
 }
 
@@ -163,7 +167,9 @@ pub struct NoteTok {
 /// whole notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Duration {
+    /// Numerator: parts of a whole note.
     pub num: u16,
+    /// Denominator: how many parts make a whole note (`4` = quarter note).
     pub den: u16,
 }
 
@@ -340,7 +346,13 @@ mod tests {
         match chord {
             Literal::Notes(v) => {
                 assert_eq!(v.len(), 3);
-                assert_eq!(v[1], NoteTok { degree: 3, accidental: -1 });
+                assert_eq!(
+                    v[1],
+                    NoteTok {
+                        degree: 3,
+                        accidental: -1
+                    }
+                );
             }
             _ => panic!("expected a note literal"),
         }
@@ -433,16 +445,27 @@ mod tests {
         );
 
         // Peel the nesting from the outside in.
-        let Expr::Context(outer) = &expr else { panic!("outer context") };
-        assert_eq!(outer.pushes, vec![Push::Mode(mode_by_name("dorian").unwrap())]);
+        let Expr::Context(outer) = &expr else {
+            panic!("outer context")
+        };
+        assert_eq!(
+            outer.pushes,
+            vec![Push::Mode(mode_by_name("dorian").unwrap())]
+        );
 
-        let Expr::Context(tonic) = &*outer.inner else { panic!("tonic context") };
+        let Expr::Context(tonic) = &*outer.inner else {
+            panic!("tonic context")
+        };
         assert_eq!(tonic.pushes, vec![Push::Tonic(5), Push::Octave(5)]);
 
-        let Expr::Context(tempo) = &*tonic.inner else { panic!("tempo context") };
+        let Expr::Context(tempo) = &*tonic.inner else {
+            panic!("tempo context")
+        };
         assert_eq!(tempo.pushes, vec![Push::Tempo(60)]);
 
-        let Expr::Context(duration) = &*tempo.inner else { panic!("duration context") };
+        let Expr::Context(duration) = &*tempo.inner else {
+            panic!("duration context")
+        };
         assert_eq!(duration.pushes, vec![Push::Duration(Duration::new(1, 4))]);
 
         assert_eq!(*duration.inner, inner);

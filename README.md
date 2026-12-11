@@ -1,0 +1,125 @@
+# mlc — MusicLang compiler
+
+`mlc` compiles [MusicLang (MUL)](SPEC.md), a text-based composing tool that
+represents music as a data structure, into Standard MIDI Files.
+
+```
+MUL text ──(nom parser)──► MUL AST ──► MIL statements ──► MIDI events ──► SMF bytes
+```
+
+MUL is the human-readable surface syntax. MIL (MusicLang Intermediate
+Language) is a stack-machine IR of `PUSH`/`POP`/`PLAY`/`SYNC` statements that
+executes into MIDI events; it exists mostly for debugging compilation issues
+and to keep the two compilers simple. The full language definition lives in
+[SPEC.md](SPEC.md); the implementation plan is [plan.md](plan.md).
+
+## Usage
+
+```
+mlc [OPTIONS] [INPUT]
+
+Arguments:
+  [INPUT]  Input file to compile. Reads from stdin when omitted or `-`.
+
+Options:
+  --to-mil     Output is MIL: compile MUL to MIL.
+  --from-mil   Input is MIL: compile MIL to MIDI.
+  --ast        Debug: dump the MUL AST and compiled MIL as text to stdout.
+  -o, --output <FILE>  Output file. Writes to stdout when `-`.
+  -h, --help           Print help.
+  -V, --version        Print version.
+```
+
+- `mlc --to-mil song.mul` — MUL → MIL text.
+- `mlc --from-mil song.mil` — MIL → MIDI.
+- `mlc song.mul` — MUL → MIDI directly.
+- `--from-mil` and `--to-mil` cannot be combined.
+- Without `-o`, the output extension is **appended** to the input name
+  (`song.mul` → `song.mul.mid`), so the input is never clobbered.
+- With no input file (or `-`), input is read from stdin and output written to
+  stdout.
+- `--ast` dumps the parsed MUL AST (Rust `Debug` form) followed by the
+  compiled MIL text, to stdout; it takes precedence over `--to-mil` and
+  cannot be combined with `--from-mil`.
+
+Exit codes: `0` success, `1` compile or I/O error (message on stderr), `2`
+usage error.
+
+## Format overview
+
+**MUL** is a whitespace-separated sequence of expressions:
+
+- Notes are 1-based scale degrees (`1` = the tonic), with `#`/`b` accidentals
+  (`3b`); `-` is a pause. Notes joined with `_` sound together
+  (`1_3_5`).
+- `{ ... }` groups a sequence; `[ ... ]` runs expressions concurrently, each
+  on its own track.
+- Chord expressions wrap the following expression: `M`/`m`/`M7` for major,
+  minor, and major seventh chords, and `I`–`VII`/`i`–`vii` as shorthand for
+  `M <degree>`/`m <degree>`.
+- Context expressions push stack values around the following expression:
+  mode names (`major`, `dorian`, ...), pitch names (`F5` → Tonic + Octave),
+  `tempo 60`, and durations (`1/4`, `1/2` ... fractions of a whole note).
+
+**MIL** is a flat statement list executed against seven value stacks (Mode,
+Tonic, Octave, Duration, Tempo, Instrument, Track) with defaults per
+SPEC.md:
+
+```
+PUSH Mode 024579B   PUSH Tonic 5      set a stack value
+POP Duration        pop a stack (defaults are never popped)
+PLAY 0_2b_4 - 7     play notes/pauses on the current track
+SYNC 0 1 2          sync track positions to their maximum
+```
+
+## Examples
+
+The `examples/` directory holds fixtures with their expected MIL output
+(a test asserts they stay in sync):
+
+| Fixture | Shows |
+|---|---|
+| `twinkle.mul` | Twinkle Twinkle Little Star in F major: contexts (`major`, `F5`, `tempo`, `1/4`) and a trailing long note (`1/2 1`). |
+| `chords.mul` | Chord syntax: `_`-joined notes (`1_3_5`), a wrapped `M7` chord, and a minor chord (`m 2`). |
+| `duet.mul` | Concurrency: the SPEC's `[ ... ]` example — a melody and a chord progression (I ii iii ...) on separate tracks, synced around the block. |
+
+To hear a fixture, compile it to MIDI and play the result with any MIDI
+player (e.g. `timidity`, `fluidsynth`, or a DAW):
+
+```
+mlc examples/twinkle.mul -o twinkle.mid
+```
+
+`duet.mid` has one SMF track per concurrent expression (format 1, channel =
+track index mod 16); notes are fixed-velocity (100) and the tempo comes from
+the Tempo stack (default 100 BPM).
+
+## Build and test
+
+Requires a recent Rust toolchain (edition 2024).
+
+```
+cargo build            # debug build
+cargo test             # unit, golden, and end-to-end tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+Dependencies: [clap](https://crates.io/crates/clap) (CLI),
+[nom](https://crates.io/crates/nom) (parsing),
+[wmidi](https://crates.io/crates/wmidi) (MIDI message encoding).
+
+## Project layout
+
+| Path | Contents |
+|---|---|
+| `src/main.rs`, `src/cli.rs` | Thin binary; clap CLI, I/O, format dispatch |
+| `src/mul.rs`, `src/mul/parser.rs` | MUL domain types (AST) + nom parser |
+| `src/mil.rs`, `src/mil/parser.rs`, `src/mil/emit.rs` | MIL domain types + nom parser + text printer |
+| `src/mul_mil.rs` | Sans-io compiler: MUL AST → MIL statements |
+| `src/mil_midi.rs` | Sans-io compiler: MIL statements → MIDI events + SMF writer |
+| `tests/cli.rs` | End-to-end tests driving the real binary |
+| `examples/` | Sample `.mul` files with golden `.mil` output |
+
+The two compilers are sans-io (`fn compile(...) -> Vec<...>`); all file and
+stdio access lives in `cli.rs`.

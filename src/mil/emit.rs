@@ -98,12 +98,24 @@ mod tests {
             Statement::Push(Stack::Duration, Value::Duration(128)),
             Statement::Play(vec![
                 PlayEvent::Notes(vec![
-                    Note { degree: 0, accidental: 0 },
-                    Note { degree: 2, accidental: -1 },
-                    Note { degree: 4, accidental: 1 },
+                    Note {
+                        degree: 0,
+                        accidental: 0,
+                    },
+                    Note {
+                        degree: 2,
+                        accidental: -1,
+                    },
+                    Note {
+                        degree: 4,
+                        accidental: 1,
+                    },
                 ]),
                 PlayEvent::Pause,
-                PlayEvent::Notes(vec![Note { degree: 7, accidental: 0 }]),
+                PlayEvent::Notes(vec![Note {
+                    degree: 7,
+                    accidental: 0,
+                }]),
             ]),
             Statement::Sync(vec![0, 1, 2]),
             Statement::Pop(Stack::Duration),

@@ -7,15 +7,15 @@
 //! recursively reads the single expression it wraps.
 
 use nom::{
-    bytes::complete::{tag, take_while1},
     IResult, Parser,
+    bytes::complete::{tag, take_while1},
 };
 
 use crate::mil::Mode;
 
 use super::{
-    letter_semitones, mode_by_name, Chord, ChordKind, Context, Duration, Expr, Literal, Mul,
-    NoteTok, Push,
+    Chord, ChordKind, Context, Duration, Expr, Literal, Mul, NoteTok, Push, letter_semitones,
+    mode_by_name,
 };
 
 /// Parse MUL text into a [`Mul`] program.
@@ -178,10 +178,7 @@ enum WordKind {
     ChordName(ChordKind),
     Tempo,
     Duration(Duration),
-    Pitch {
-        tonic: u8,
-        octave: Option<u8>,
-    },
+    Pitch { tonic: u8, octave: Option<u8> },
     Pause,
 }
 
@@ -374,7 +371,7 @@ fn pause_expr() -> Expr {
 mod tests {
     use super::*;
     use crate::mul::{
-        Chord, ChordKind, Context, Duration, Expr, Literal, mode_by_name, NoteTok, Push,
+        Chord, ChordKind, Context, Duration, Expr, Literal, NoteTok, Push, mode_by_name,
     };
 
     #[test]
@@ -400,12 +397,7 @@ mod tests {
         let mul = parse("3b 4# 5## 6bb").unwrap();
         assert_eq!(
             mul.exprs(),
-            &[
-                note(3, -1),
-                note(4, 1),
-                note(5, 2),
-                note(6, -2),
-            ]
+            &[note(3, -1), note(4, 1), note(5, 2), note(6, -2),]
         );
     }
 
@@ -421,9 +413,18 @@ mod tests {
         assert_eq!(
             mul.exprs(),
             &[Expr::Literal(Literal::Notes(vec![
-                NoteTok { degree: 1, accidental: 0 },
-                NoteTok { degree: 3, accidental: 0 },
-                NoteTok { degree: 5, accidental: 0 },
+                NoteTok {
+                    degree: 1,
+                    accidental: 0
+                },
+                NoteTok {
+                    degree: 3,
+                    accidental: 0
+                },
+                NoteTok {
+                    degree: 5,
+                    accidental: 0
+                },
             ]))]
         );
     }
@@ -434,9 +435,18 @@ mod tests {
         assert_eq!(
             mul.exprs(),
             &[Expr::Literal(Literal::Notes(vec![
-                NoteTok { degree: 1, accidental: 0 },
-                NoteTok { degree: 3, accidental: -1 },
-                NoteTok { degree: 5, accidental: 0 },
+                NoteTok {
+                    degree: 1,
+                    accidental: 0
+                },
+                NoteTok {
+                    degree: 3,
+                    accidental: -1
+                },
+                NoteTok {
+                    degree: 5,
+                    accidental: 0
+                },
             ]))]
         );
     }

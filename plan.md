@@ -248,7 +248,7 @@ drive the real binary via `CARGO_BIN_EXE_mlc` against the new `examples/
 twinkle.*` fixtures (file I/O, stdin/stdout, default output naming, and the
 error paths). — 12 tests, all green.
 
-### Step 9 — Polish
+### Step 9 — Polish ✅ done
 
 - Fixtures in `examples/`: `twinkle.mul` (SPEC dorian example), chord
   example, concurrency example, with expected `.mil` and notes on MIDI output.
@@ -260,6 +260,20 @@ error paths). — 12 tests, all green.
 
 **Verify:** full `cargo test` suite green; manual smoke test compiles all
 fixtures to MIDI and inspects output (bytes/tool).
+
+Shipped shape: fixtures are `twinkle` (kept as the user-fixed `major` version
+rather than the SPEC dorian text; the dorian example stays a golden test),
+`chords` (`_` notes + `M7` + `m`), and `duet` (the SPEC concurrency example),
+each with a golden `.mil`. The e2e sweep in `tests/cli.rs` compiles every
+`examples/*.mul` on each run: MUL→MIL must match the golden byte-for-byte,
+and both MIDI paths must produce plausible SMF. Edge cases landed as tests:
+empty `{}`/`[]` (incl. `[ { } ]`), sibling nested brackets, deep sequences
+and run folding, degree > 7 wrapping (MUL→MIL and MIL→MIDI), PUSH/POP
+balance, and the evaluator's never-pop-below-default guard. `--ast` dumps the
+AST (Rust `Debug`) + compiled MIL to stdout (errors with `--from-mil`).
+README covers usage, formats, fixtures, and build/test; clippy
+(`--all-targets -- -D warnings`) and fmt clean; doc comments filled in on
+public items.
 
 ## Test strategy
 

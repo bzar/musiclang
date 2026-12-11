@@ -1,11 +1,12 @@
-//! End-to-end CLI tests (Step 8 of `plan.md`).
+//! End-to-end CLI tests (Steps 8–9 of `plan.md`).
 //!
 //! These drive the real `mlc` binary (cargo exposes it as
 //! `CARGO_BIN_EXE_mlc`) and check the three jobs, the file and stdin/stdout
-//! output paths, and error reporting with exit codes. Argument resolution
-//! itself is unit-tested in `src/cli.rs`.
+//! output paths, the `--ast` debug dump, and error reporting with exit
+//! codes. Argument resolution itself is unit-tested in `src/cli.rs`.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const TWINKLE_MUL: &str = include_str!("../examples/twinkle.mul");
@@ -55,10 +56,7 @@ fn assert_smf(bytes: &[u8]) {
         &64u16.to_be_bytes(),
         "expected 64 ticks per quarter"
     );
-    assert!(
-        bytes.windows(4).any(|w| w == b"MTrk"),
-        "missing MTrk chunk"
-    );
+    assert!(bytes.windows(4).any(|w| w == b"MTrk"), "missing MTrk chunk");
 }
 
 // -- The three jobs ----------------------------------------------------------
@@ -83,6 +81,77 @@ fn mul_to_midi_end_to_end() {
     let run = run(&["examples/twinkle.mul", "-o", "-"], b"");
     assert!(run.success, "stderr: {}", run.stderr);
     assert_smf(&run.stdout);
+}
+
+// -- Fixtures and debug dump --------------------------------------------------
+
+/// Every `examples/*.mul` fixture must compile to its sibling `.mil` golden
+/// file, and both the MUL and MIL paths must produce plausible SMF bytes.
+#[test]
+fn example_fixtures_compile_end_to_end() {
+    let muls: Vec<PathBuf> = std::fs::read_dir("examples")
+        .expect("read examples/")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "mul"))
+        .collect();
+    assert!(!muls.is_empty(), "no .mul fixtures found in examples/");
+
+    for mul in &muls {
+        let mil = mul.with_extension("mil");
+        let golden = std::fs::read_to_string(&mil)
+            .unwrap_or_else(|e| panic!("missing golden {}: {e}", mil.display()));
+        let (mul_str, mil_str) = (mul.to_str().unwrap(), mil.to_str().unwrap());
+
+        // MUL -> MIL matches the golden fixture byte for byte.
+        let to_mil = run(&["--to-mil", mul_str, "-o", "-"], b"");
+        assert!(to_mil.success, "{mul_str}: stderr: {}", to_mil.stderr);
+        assert_eq!(to_mil.stdout_str(), golden, "{mul_str} -> MIL mismatch");
+
+        // MUL -> MIDI and MIL -> MIDI both produce plausible SMF.
+        let mul_to_midi = run(&[mul_str, "-o", "-"], b"");
+        assert!(
+            mul_to_midi.success,
+            "{mul_str}: stderr: {}",
+            mul_to_midi.stderr
+        );
+        assert_smf(&mul_to_midi.stdout);
+
+        let mil_to_midi = run(&["--from-mil", mil_str, "-o", "-"], b"");
+        assert!(
+            mil_to_midi.success,
+            "{mil_str}: stderr: {}",
+            mil_to_midi.stderr
+        );
+        assert_smf(&mil_to_midi.stdout);
+    }
+}
+
+#[test]
+fn ast_dump_shows_ast_and_mil() {
+    let run = run(&["--ast", "examples/twinkle.mul"], b"");
+    assert!(run.success, "stderr: {}", run.stderr);
+    let out = run.stdout_str();
+    assert!(out.contains("AST:"), "missing AST dump: {out}");
+    assert!(out.contains("MIL:"), "missing MIL dump: {out}");
+    // The compiled MIL of the twinkle fixture, verbatim.
+    assert!(
+        out.contains("PLAY 0 0 4 4 5 5 4 - 3 3 2 2 1 1"),
+        "missing PLAY in dump: {out}"
+    );
+    // Debug output goes to stdout and creates no generated file.
+    assert!(!PathBuf::from("examples/twinkle.mul.ast").exists());
+}
+
+#[test]
+fn ast_with_from_mil_is_an_error() {
+    let run = run(&["--ast", "--from-mil", "examples/twinkle.mil"], b"");
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("cannot be combined"),
+        "stderr: {}",
+        run.stderr
+    );
 }
 
 // -- stdin / stdout paths ----------------------------------------------------

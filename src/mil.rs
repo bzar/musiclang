@@ -102,7 +102,11 @@ impl Mode {
     pub fn to_hex(&self) -> String {
         self.0
             .iter()
-            .map(|d| char::from_digit(u32::from(*d), 16).unwrap().to_ascii_uppercase())
+            .map(|d| {
+                char::from_digit(u32::from(*d), 16)
+                    .unwrap()
+                    .to_ascii_uppercase()
+            })
             .collect()
     }
 
@@ -147,6 +151,7 @@ pub enum Value {
     Mode(Mode),
     /// Tonic in semitones (hexadecimal in MIL text).
     Tonic(u8),
+    /// Octave number (decimal in MIL text; 4 = middle octave).
     Octave(u8),
     /// Note duration in 256th notes (default 64 = quarter note).
     Duration(u16),
@@ -154,6 +159,7 @@ pub enum Value {
     Tempo(u16),
     /// General MIDI program number.
     Instrument(u8),
+    /// Track number played next (decimal in MIL text).
     Track(u8),
 }
 
@@ -213,7 +219,9 @@ impl Value {
 /// (`#` = +1, `b` = -1; e.g. `3b` → `{ degree: 3, accidental: -1 }`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Note {
+    /// 0-based scale degree (MUL notes are 1-based; see [`Mode::note_semitones`]).
     pub degree: i16,
+    /// Net semitone adjustment (`#` = +1, `b` = -1).
     pub accidental: i8,
 }
 
@@ -232,7 +240,9 @@ pub enum PlayEvent {
 /// A MIL statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
+    /// Push a value onto a stack.
     Push(Stack, Value),
+    /// Pop the top value off a stack (the default bottom value is never popped).
     Pop(Stack),
     /// Play a time sequence of events on the current track.
     Play(Vec<PlayEvent>),
@@ -245,10 +255,12 @@ pub enum Statement {
 pub struct Mil(Vec<Statement>);
 
 impl Mil {
+    /// A program from its statements.
     pub fn new(statements: Vec<Statement>) -> Mil {
         Mil(statements)
     }
 
+    /// The statements, in execution order.
     pub fn statements(&self) -> &[Statement] {
         &self.0
     }
@@ -290,7 +302,15 @@ mod tests {
         .map(Stack::name);
         assert_eq!(
             names,
-            ["Mode", "Tonic", "Octave", "Duration", "Tempo", "Instrument", "Track"]
+            [
+                "Mode",
+                "Tonic",
+                "Octave",
+                "Duration",
+                "Tempo",
+                "Instrument",
+                "Track"
+            ]
         );
     }
 

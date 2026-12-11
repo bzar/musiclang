@@ -15,13 +15,13 @@
 //! stacks take decimal values.
 
 use nom::{
+    IResult, Parser,
     branch::alt,
     bytes::complete::{tag, take_while1},
     character::complete::multispace1,
     combinator::{map_res, value},
     multi::{many0, separated_list1},
     sequence::preceded,
-    IResult, Parser,
 };
 
 use super::{Mil, Mode, Note, PlayEvent, Stack, Statement, Value};
@@ -98,7 +98,10 @@ fn play(input: &str) -> IResult<&str, Statement> {
 fn sync(input: &str) -> IResult<&str, Statement> {
     let (input, tracks) = preceded(
         tag("SYNC"),
-        preceded(multispace1, separated_list1(multispace1, map_res(decimal, dec::<u8>))),
+        preceded(
+            multispace1,
+            separated_list1(multispace1, map_res(decimal, dec::<u8>)),
+        ),
     )
     .parse(input)?;
     Ok((input, Statement::Sync(tracks)))
@@ -124,9 +127,13 @@ fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
         Stack::Mode => map_res(hex_digits, mode_value).parse(input),
         Stack::Tonic => map_res(hex_digits, hex_tonic_value).parse(input),
         Stack::Octave => map_res(decimal, dec::<u8>).map(Value::Octave).parse(input),
-        Stack::Duration => map_res(decimal, dec::<u16>).map(Value::Duration).parse(input),
+        Stack::Duration => map_res(decimal, dec::<u16>)
+            .map(Value::Duration)
+            .parse(input),
         Stack::Tempo => map_res(decimal, dec::<u16>).map(Value::Tempo).parse(input),
-        Stack::Instrument => map_res(decimal, dec::<u8>).map(Value::Instrument).parse(input),
+        Stack::Instrument => map_res(decimal, dec::<u8>)
+            .map(Value::Instrument)
+            .parse(input),
         Stack::Track => map_res(decimal, dec::<u8>).map(Value::Track).parse(input),
     }
 }
@@ -141,8 +148,8 @@ fn play_event(input: &str) -> IResult<&str, PlayEvent> {
 
 fn note(input: &str) -> IResult<&str, Note> {
     let (input, degree) = map_res(decimal, dec::<i16>).parse(input)?;
-    let (input, adjustments) = many0(alt((value(1i8, tag("#")), value(-1i8, tag("b")))))
-        .parse(input)?;
+    let (input, adjustments) =
+        many0(alt((value(1i8, tag("#")), value(-1i8, tag("b"))))).parse(input)?;
     Ok((
         input,
         Note {
@@ -336,11 +343,23 @@ SYNC 0 1 2 3
         assert_eq!(
             mil.statements(),
             &[Statement::Play(vec![
-                PlayEvent::Notes(vec![Note { degree: 3, accidental: -1 }]),
-                PlayEvent::Notes(vec![Note { degree: 4, accidental: 1 }]),
-                PlayEvent::Notes(vec![Note { degree: 5, accidental: 2 }]),
+                PlayEvent::Notes(vec![Note {
+                    degree: 3,
+                    accidental: -1
+                }]),
+                PlayEvent::Notes(vec![Note {
+                    degree: 4,
+                    accidental: 1
+                }]),
+                PlayEvent::Notes(vec![Note {
+                    degree: 5,
+                    accidental: 2
+                }]),
                 PlayEvent::Pause,
-                PlayEvent::Notes(vec![Note { degree: 6, accidental: -2 }]),
+                PlayEvent::Notes(vec![Note {
+                    degree: 6,
+                    accidental: -2
+                }]),
             ])]
         );
     }

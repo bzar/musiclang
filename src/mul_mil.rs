@@ -23,7 +23,7 @@
 
 use std::collections::HashSet;
 
-use crate::mil::{Note, PlayEvent, Statement, Stack, Value};
+use crate::mil::{Note, PlayEvent, Stack, Statement, Value};
 use crate::mul::{ChordKind, Context, Expr, Literal, Mul, NoteTok, Push};
 
 /// Compile a MUL program into MIL statements.
@@ -221,8 +221,8 @@ fn expand_chord(out: &mut [Statement], kind: ChordKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mil::emit::emit;
     use crate::mil::Mil;
+    use crate::mil::emit::emit;
     use crate::mul::parser::parse;
 
     /// Parse MUL, compile to MIL, and render as canonical MIL text.
@@ -242,11 +242,13 @@ mod tests {
 
     #[test]
     fn golden_dorian_example() {
-        let text = compile_to_text("\
+        let text = compile_to_text(
+            "\
 dorian F5 tempo 60 1/4 {
   1 1 1 3 2 2 2 4 3 3 2 2 1/2 1
 }
-");
+",
+        );
         assert_eq!(
             text,
             "\
@@ -270,11 +272,13 @@ POP Mode
 
     #[test]
     fn golden_g_major_example() {
-        let text = compile_to_text("\
+        let text = compile_to_text(
+            "\
 G major {
   1 3 5
 }
-");
+",
+        );
         assert_eq!(
             text,
             "\
@@ -289,11 +293,13 @@ POP Tonic
 
     #[test]
     fn golden_concurrent_example() {
-        let text = compile_to_text("\
+        let text = compile_to_text(
+            "\
 [
   1 3 5
 ]
-");
+",
+        );
         assert_eq!(
             text,
             "\
@@ -489,12 +495,14 @@ POP Track
         // plays I ii iii ii iii ii I ii as major/minor triads; each chord
         // is a function expression, so it emits its own PLAY (folding joins
         // only adjacent literals).
-        let text = compile_to_text("\
+        let text = compile_to_text(
+            "\
 [
   C4 1/4 { 1 1 4 4 5 5 4 - 4 4 3 3 2 2 1 - }
   C3 1/2 { I   ii  iii ii  iii ii  I   ii  }
 ]
-");
+",
+        );
         assert_eq!(
             text,
             "\
@@ -539,8 +547,109 @@ SYNC 0 1 2
 
     #[test]
     fn empty_contexts_still_bracket() {
-        assert_eq!(compile_to_text("1/4 { }"), "PUSH Duration 64\nPOP Duration\n");
+        assert_eq!(
+            compile_to_text("1/4 { }"),
+            "PUSH Duration 64\nPOP Duration\n"
+        );
         // An empty bracket just SYNCs the current track with itself.
         assert_eq!(compile_to_text("[ ]"), "SYNC 0\nSYNC 0\n");
+    }
+
+    #[test]
+    fn empty_sequence_still_gets_its_own_track() {
+        // `[ { } ]`: an empty sequence is still an expression, so it gets a
+        // track (the SYNCs bracket it).
+        assert_eq!(
+            compile_to_text("[ { } ]"),
+            "SYNC 0 1\nPUSH Track 1\nPOP Track\nSYNC 0 1\n"
+        );
+    }
+
+    #[test]
+    fn sibling_nested_brackets_get_distinct_tracks() {
+        // [ [ 1 ] [ 2 ] ]: the outer bracket takes tracks 1 and 2; each
+        // inner bracket allocates fresh tracks (3 and 4) and SYNCs against
+        // the track it runs on.
+        let text = compile_to_text("[ [ 1 ] [ 2 ] ]");
+        assert_eq!(
+            text,
+            "\
+SYNC 0 1 2
+PUSH Track 1
+SYNC 1 3
+PUSH Track 3
+PLAY 0
+POP Track
+SYNC 1 3
+POP Track
+PUSH Track 2
+SYNC 2 4
+PUSH Track 4
+PLAY 1
+POP Track
+SYNC 2 4
+POP Track
+SYNC 0 1 2
+"
+        );
+    }
+
+    #[test]
+    fn deep_sequences_collapse_to_flat_plays() {
+        // Nesting depth does not matter: only the leaves reach PLAYs.
+        assert_eq!(compile_to_text("{ { { 1 } } }"), "PLAY 0\n");
+        // A brace sequence is an expression, so it flushes the pending run:
+        // literals fold within a brace level, not across one.
+        assert_eq!(compile_to_text("{ 1 { 2 } 3 }"), "PLAY 0\nPLAY 1\nPLAY 2\n");
+    }
+
+    #[test]
+    fn long_runs_fold_into_a_single_play() {
+        // Deep sequences of literals: 100 notes fold into one PLAY.
+        let text = compile_to_text(&"1 ".repeat(100));
+        assert_eq!(text.split_whitespace().count(), 101); // PLAY + 100 degrees
+        assert_eq!(text.matches('\n').count(), 1);
+    }
+
+    #[test]
+    fn degrees_beyond_one_octave_wrap() {
+        // MUL degrees are 1-based and unbounded: 8 is the tonic an octave up
+        // (MIL degree 7 wraps over the 7-note mode), 15 wraps twice.
+        assert_eq!(compile_to_text("8"), "PLAY 7\n");
+        assert_eq!(compile_to_text("1_8_15"), "PLAY 0_7_14\n");
+    }
+
+    #[test]
+    fn pushes_and_pops_are_balanced() {
+        // Every compiled program pops exactly what it pushed, per stack:
+        // contexts and bracket tracks always emit matching POPs.
+        fn assert_balanced(mul_text: &str) {
+            let mul = parse(mul_text).unwrap_or_else(|e| panic!("parse failed: {e}"));
+            let mut pushes = [0usize; Stack::ALL.len()];
+            let mut pops = [0usize; Stack::ALL.len()];
+            for statement in compile(&mul) {
+                match statement {
+                    Statement::Push(stack, _) => pushes[stack as usize] += 1,
+                    Statement::Pop(stack) => pops[stack as usize] += 1,
+                    Statement::Play(_) | Statement::Sync(_) => {}
+                }
+            }
+            assert_eq!(pushes, pops, "unbalanced PUSH/POP in {mul_text:?}");
+        }
+
+        for text in [
+            "",
+            "1 3 5",
+            "dorian F5 tempo 60 1/4 { 1 1 1 3 2 2 2 4 3 3 2 2 1/2 1 }",
+            "G major { 1 3 5 }",
+            "[ 1 3 5 ]",
+            "[ [ 1 2 ] 3 ]",
+            "[ { } ]",
+            "M7 { 1 4 5 1 }",
+            "1_3_5 M7 { 1 4 5 1 } m 2",
+            "[ C4 1/4 { 1 - } C3 1/2 { I ii } ]",
+        ] {
+            assert_balanced(text);
+        }
     }
 }

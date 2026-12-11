@@ -58,6 +58,7 @@ impl Event {
 /// Compiled MIDI: one event list per MIL track, sorted by tick.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Midi {
+    /// Events per MIL track, sorted by tick.
     pub tracks: Vec<Vec<Event>>,
 }
 
@@ -339,7 +340,9 @@ impl State {
             // a note-off precedes the next note-on).
             track.sort_by_key(Event::tick);
         }
-        Midi { tracks: self.tracks }
+        Midi {
+            tracks: self.tracks,
+        }
     }
 }
 
@@ -540,6 +543,36 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_degrees_sound_an_octave_up() {
+        // MIL degree 7 wraps past the 7-note mode: the tonic an octave up.
+        // Degree 0 is middle C (MIDI 60), so degree 7 is C5 = MIDI 72.
+        let midi = compile(&parse("PLAY 7\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 72),
+                off(Channel::Ch1, 64, 72)
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_pops_never_reach_below_the_defaults() {
+        // Hand-edited MIL can pop more than it pushes; the bottom default
+        // values are never popped, so PLAY still sees the defaults.
+        let midi = compile(&parse("POP Mode\nPOP Tonic\nPLAY 0\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 60)
+            ]
+        );
+    }
+
+    #[test]
     fn vlq_encoding() {
         let cases: [(u32, Vec<u8>); 6] = [
             (0, vec![0x00]),
@@ -563,11 +596,11 @@ mod tests {
         let expected: Vec<u8> = [
             b"MThd".as_slice(),
             &[0, 0, 0, 6],
-            &[0, 1],         // format 1
-            &[0, 1],         // one track
-            &[0, 64],        // 64 ticks per quarter note
+            &[0, 1],  // format 1
+            &[0, 1],  // one track
+            &[0, 64], // 64 ticks per quarter note
             b"MTrk".as_slice(),
-            &[0, 0, 0, 19],  // track data length
+            &[0, 0, 0, 19], // track data length
             // Set tempo 600000 µs/quarter.
             &[0x00, 0xFF, 0x51, 0x03, 0x09, 0x27, 0xC0],
             // Note on C4 (60), velocity 100.

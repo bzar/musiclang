@@ -9,6 +9,10 @@
 //! inspected. Default output names append the output extension to the
 //! input name (`song.mul` -> `song.mul.mid`); stdin compiles to stdout.
 //!
+//! `--ast` is a debug mode (Step 9 of `plan.md`): it dumps the parsed MUL
+//! AST and the compiled MIL as text to stdout instead of compiling, and
+//! cannot be combined with `--from-mil`.
+//!
 //! Exit codes: 0 on success, 1 on compile or I/O errors (message on
 //! stderr), 2 on usage errors (clap).
 
@@ -33,6 +37,12 @@ pub struct Args {
     #[arg(long)]
     pub to_mil: bool,
 
+    /// Debug: dump the MUL AST and compiled MIL as text to stdout instead
+    /// of compiling (takes precedence over `--to-mil`; cannot be combined
+    /// with `--from-mil`).
+    #[arg(long)]
+    pub ast: bool,
+
     /// Output file. Writes to stdout when `-`.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
@@ -41,15 +51,20 @@ pub struct Args {
 /// Compile job selected from the CLI switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Job {
+    /// MUL in, MIL text out (`--to-mil`).
     MulToMil,
+    /// MUL in, MIDI out (no switches).
     MulToMidi,
+    /// MIL in, MIDI out (`--from-mil`).
     MilToMidi,
 }
 
 /// Where compiled output is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
+    /// A file on disk.
     File(PathBuf),
+    /// Standard output.
     Stdout,
 }
 
@@ -60,6 +75,9 @@ pub struct Plan {
     pub input: Option<PathBuf>,
     pub output: Output,
     pub job: Job,
+    /// Debug dump mode (`--ast`): output the MUL AST + compiled MIL text
+    /// instead of the job's result.
+    pub ast: bool,
 }
 
 /// Resolve CLI arguments into a [`Plan`]. Pure and unit-testable.
@@ -70,6 +88,9 @@ pub struct Plan {
 pub fn plan(args: &Args) -> Result<Plan, String> {
     if args.from_mil && args.to_mil {
         return Err("--from-mil and --to-mil cannot be combined".into());
+    }
+    if args.ast && args.from_mil {
+        return Err("--ast dumps the MUL AST; it cannot be combined with --from-mil".into());
     }
     let job = match (args.from_mil, args.to_mil) {
         (true, false) => Job::MilToMidi,
@@ -89,6 +110,9 @@ pub fn plan(args: &Args) -> Result<Plan, String> {
     let output = match args.output.as_deref() {
         Some(o) if o.as_os_str() == "-" => Output::Stdout,
         Some(path) => Output::File(path.to_path_buf()),
+        // The AST dump is debug output: it goes to stdout even when the
+        // input is a file, so no generated file appears by default.
+        None if args.ast => Output::Stdout,
         None => match input.as_deref() {
             // No input file: stdin in, stdout out.
             None => Output::Stdout,
@@ -100,6 +124,7 @@ pub fn plan(args: &Args) -> Result<Plan, String> {
         input,
         output,
         job,
+        ast: args.ast,
     })
 }
 
@@ -117,6 +142,7 @@ fn default_output_path(input: &Path, job: Job) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// CLI entry point: parse arguments and map results to exit codes.
 pub fn main() -> ExitCode {
     let args = Args::parse();
     match run(&args) {
@@ -131,7 +157,11 @@ pub fn main() -> ExitCode {
 fn run(args: &Args) -> Result<(), String> {
     let plan = plan(args)?;
     let input = read_input(plan.input.as_deref())?;
-    let output = compile(plan.job, &input)?;
+    let output = if plan.ast {
+        dump_ast(&input)?
+    } else {
+        compile(plan.job, &input)?
+    };
     write_output(&plan.output, &output)
 }
 
@@ -139,8 +169,7 @@ fn run(args: &Args) -> Result<(), String> {
 /// the job's output bytes. All three jobs share the MIL middle stage; only
 /// the endpoints differ (Step 8 of plan.md lands the MUL front end here).
 fn compile(job: Job, input: &[u8]) -> Result<Vec<u8>, String> {
-    let text =
-        std::str::from_utf8(input).map_err(|e| format!("input is not valid UTF-8: {e}"))?;
+    let text = as_text(input)?;
     match job {
         Job::MulToMil => {
             let mul = crate::mul::parser::parse(text)?;
@@ -159,6 +188,20 @@ fn compile(job: Job, input: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Debug dump (`--ast`, Step 9 of plan.md): the parsed MUL AST in Rust
+/// `Debug` form, followed by the compiled MIL as text.
+fn dump_ast(input: &[u8]) -> Result<Vec<u8>, String> {
+    let text = as_text(input)?;
+    let mul = crate::mul::parser::parse(text)?;
+    let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
+    Ok(format!("AST:\n{mul:#?}\nMIL:\n{}", crate::mil::emit::emit(&mil)).into_bytes())
+}
+
+/// Validate input bytes as UTF-8 text.
+fn as_text(input: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(input).map_err(|e| format!("input is not valid UTF-8: {e}"))
+}
+
 fn read_input(input: Option<&Path>) -> Result<Vec<u8>, String> {
     match input {
         None => {
@@ -168,8 +211,7 @@ fn read_input(input: Option<&Path>) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("failed to read stdin: {e}"))?;
             Ok(buf)
         }
-        Some(path) => fs::read(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display())),
+        Some(path) => fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display())),
     }
 }
 
@@ -178,8 +220,9 @@ fn write_output(output: &Output, data: &[u8]) -> Result<(), String> {
         Output::Stdout => std::io::stdout()
             .write_all(data)
             .map_err(|e| format!("failed to write stdout: {e}")),
-        Output::File(path) => fs::write(path, data)
-            .map_err(|e| format!("failed to write {}: {e}", path.display())),
+        Output::File(path) => {
+            fs::write(path, data).map_err(|e| format!("failed to write {}: {e}", path.display()))
+        }
     }
 }
 
@@ -270,5 +313,36 @@ mod tests {
     fn output_dash_is_stdout() {
         let plan = plan(&parse(&["mlc", "-o", "-", "song.mul"])).unwrap();
         assert_eq!(plan.output, Output::Stdout);
+    }
+
+    #[test]
+    fn ast_dump_goes_to_stdout_even_with_a_file_input() {
+        let plan = plan(&parse(&["mlc", "--ast", "song.mul"])).unwrap();
+        assert!(plan.ast);
+        // Debug output never creates a generated file by default.
+        assert_eq!(plan.output, Output::Stdout);
+    }
+
+    #[test]
+    fn ast_honors_an_output_override() {
+        let plan = plan(&parse(&["mlc", "--ast", "-o", "dump.txt", "song.mul"])).unwrap();
+        assert!(plan.ast);
+        assert_eq!(plan.output, Output::File("dump.txt".into()));
+    }
+
+    #[test]
+    fn ast_with_to_mil_is_allowed_and_wins() {
+        // `--ast` subsumes `--to-mil` (it dumps the MIL too), so it is not
+        // an error; the dump replaces the job's output.
+        let plan = plan(&parse(&["mlc", "--ast", "--to-mil", "song.mul"])).unwrap();
+        assert!(plan.ast);
+        assert_eq!(plan.output, Output::Stdout);
+    }
+
+    #[test]
+    fn ast_with_from_mil_is_rejected() {
+        // The dump needs a MUL AST; MIL input has none.
+        let args = parse(&["mlc", "--ast", "--from-mil", "song.mil"]);
+        assert!(plan(&args).is_err());
     }
 }

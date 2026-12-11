@@ -1,0 +1,27 @@
+SYNC 0 1 2
+PUSH Track 1
+PUSH Tonic 0
+PUSH Octave 4
+PUSH Duration 64
+PLAY 0 0 3 3 4 4 3 - 3 3 2 2 1 1 0 -
+POP Duration
+POP Octave
+POP Tonic
+POP Track
+PUSH Track 2
+PUSH Tonic 0
+PUSH Octave 3
+PUSH Duration 128
+PLAY 0_2_4
+PLAY 1_3b_5
+PLAY 2_4b_6
+PLAY 1_3b_5
+PLAY 2_4b_6
+PLAY 1_3b_5
+PLAY 0_2_4
+PLAY 1_3b_5
+POP Duration
+POP Octave
+POP Tonic
+POP Track
+SYNC 0 1 2
