@@ -1,9 +1,9 @@
-PUSH Mode 023579A
+PUSH Mode 024579B
 PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
 PUSH Duration 64
-PLAY 0 0 0 2 1 1 1 3 2 2 1 1
+PLAY 0 0 4 4 5 5 4 - 3 3 2 2 1 1
 PUSH Duration 128
 PLAY 0
 POP Duration
