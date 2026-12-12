@@ -168,16 +168,18 @@ fn run(args: &Args) -> Result<(), String> {
 /// Compile dispatch: parse the input in the job's source format and produce
 /// the job's output bytes. All three jobs share the MIL middle stage; only
 /// the endpoints differ (Step 8 of plan.md lands the MUL front end here).
+/// MUL inputs are parsed with the built-in prelude loaded (Step 3 of
+/// functions-plan.md); `--from-mil` is unaffected.
 fn compile(job: Job, input: &[u8]) -> Result<Vec<u8>, String> {
     let text = as_text(input)?;
     match job {
         Job::MulToMil => {
-            let mul = crate::mul::parser::parse(text)?;
+            let mul = crate::mul::parser::parse_with_prelude(text)?;
             let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
             Ok(crate::mil::emit::emit(&mil).into_bytes())
         }
         Job::MulToMidi => {
-            let mul = crate::mul::parser::parse(text)?;
+            let mul = crate::mul::parser::parse_with_prelude(text)?;
             let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
             Ok(crate::mil_midi::compile(&mil).to_smf())
         }
@@ -189,10 +191,11 @@ fn compile(job: Job, input: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Debug dump (`--ast`, Step 9 of plan.md): the parsed MUL AST in Rust
-/// `Debug` form, followed by the compiled MIL as text.
+/// `Debug` form, followed by the compiled MIL as text. Parses with the
+/// prelude loaded, like the compile jobs.
 fn dump_ast(input: &[u8]) -> Result<Vec<u8>, String> {
     let text = as_text(input)?;
-    let mul = crate::mul::parser::parse(text)?;
+    let mul = crate::mul::parser::parse_with_prelude(text)?;
     let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
     Ok(format!("AST:\n{mul:#?}\nMIL:\n{}", crate::mil::emit::emit(&mil)).into_bytes())
 }

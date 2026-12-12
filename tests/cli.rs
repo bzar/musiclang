@@ -154,6 +154,45 @@ fn ast_with_from_mil_is_an_error() {
     );
 }
 
+// -- Prelude (Step 3 of functions-plan.md) -------------------------------------
+
+#[test]
+fn prelude_names_compile_end_to_end() {
+    // The CLI loads the built-in prelude: the chord/scale vocabulary of
+    // chords_and_scales.md is available in every MUL file.
+    let run = run(&["--to-mil"], b"m7 { 1 3 5 }\nharmonic-minor { 1 2 3 }\n");
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert_eq!(
+        run.stdout_str(),
+        "\
+PLAY 0_2b_4_6b 2_4b_6_8b 4_6b_8_10b
+PUSH Mode 023578B
+PLAY 0 1 2
+POP Mode
+"
+    );
+}
+
+#[test]
+fn prelude_names_survive_the_midi_path() {
+    // MUL -> MIDI end to end with prelude names (and a shadowed built-in).
+    let run = run(&["-o", "-"], b"C4 1/4 { m7 1 Dom7#9 3 sus4 5 }\n");
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert_smf(&run.stdout);
+}
+
+#[test]
+fn redefining_a_prelude_name_is_an_error() {
+    // Prelude names are reserved for user files.
+    let run = run(&["--to-mil"], b"let m7 = 1\n");
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("already defined"),
+        "stderr: {}",
+        run.stderr
+    );
+}
+
 // -- stdin / stdout paths ----------------------------------------------------
 
 #[test]

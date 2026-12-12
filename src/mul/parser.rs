@@ -20,6 +20,15 @@
 //! Errors carry a message (nom 8 dropped `VerboseError`, so the parser uses
 //! its own [`MulErr`] error type); positions are rendered via
 //! [`crate::position`] in [`parse`].
+//!
+//! # The prelude (Step 3 of `functions-plan.md`)
+//!
+//! [`parse_with_prelude`] seeds the scope from the built-in prelude
+//! (`prelude.mul`, embedded with `include_str!`) before parsing user text:
+//! the full chord/scale vocabulary of `chords_and_scales.md` is available in
+//! every MUL file compiled through the CLI. Prelude names are reserved — a
+//! user file redefining one is an error. [`parse`] stays prelude-free as the
+//! pure test entry point.
 
 use nom::{
     IResult, Parser,
@@ -86,8 +95,13 @@ pub fn parse(text: &str) -> Result<Mul, String> {
 }
 
 /// The built-in prelude (Step 3 of `functions-plan.md`): `let` definitions
-/// loaded before every user file. Empty until the prelude lands.
-const PRELUDE: &str = "";
+/// loaded before every user file, covering the full chord/scale vocabulary of
+/// `chords_and_scales.md`. The prelude shadows the built-in chord names
+/// (`M`/`m`/`M7`) and mode names, which compile to byte-identical MIL
+/// (functions-plan.md Step 2); the built-ins remain for the scope-less
+/// [`parse`] entry point and for the degree shorthands (`I`–`vii`), which the
+/// prelude does not cover.
+const PRELUDE: &str = include_str!("prelude.mul");
 
 /// Parse MUL text with the prelude loaded: the prelude's `let` definitions
 /// seed the scope, then the user text is parsed against it. Redefining a
@@ -1406,9 +1420,8 @@ G major {
     }
 
     #[test]
-    fn parse_with_prelude_matches_parse_while_the_prelude_is_empty() {
-        // The prelude lands in Step 3; until then, loading it is a no-op.
-        assert!(parse_with_prelude("").unwrap().exprs().is_empty());
+    fn parse_with_prelude_seeds_the_scope_but_stays_additive() {
+        // User definitions that don't collide with the prelude work as usual.
         let text = "let q = { 1 3 5 }\nq";
         assert_eq!(
             parse_with_prelude(text).unwrap().exprs(),
@@ -1416,6 +1429,203 @@ G major {
         );
         // User duplicates still error against the shared scope.
         assert!(parse_with_prelude("let x = 1\nlet x = 2").is_err());
+    }
+
+    // -- Prelude (Step 3 of functions-plan.md) ---------------------------------
+
+    #[test]
+    fn prelude_is_valid_mul() {
+        // Loading the prelude parses cleanly: an empty user file succeeds.
+        assert!(parse_with_prelude("").unwrap().exprs().is_empty());
+        assert!(parse_with_prelude("  \n").unwrap().exprs().is_empty());
+    }
+
+    #[test]
+    fn prelude_defines_the_full_chord_and_scale_vocabulary() {
+        // Every row of chords_and_scales.md is a prelude binding (54 chords
+        // + 31 scales), each a one-argument function taking `a`.
+        let mut scope = Scope::default();
+        parse_inner(PRELUDE, &mut scope).expect("prelude must parse");
+        let names = [
+            // Chords.
+            "M",
+            "m",
+            "aug",
+            "dim",
+            "P5",
+            "M6",
+            "m6",
+            "M6/9",
+            "m6/9",
+            "Dom7",
+            "M7",
+            "m7",
+            "mMaj7",
+            "dim7",
+            "m7b5",
+            "aug7",
+            "Dom7#11",
+            "Dom7b5",
+            "M7#5",
+            "M7b5",
+            "m7#5",
+            "M7#11",
+            "dimMaj7",
+            "add9",
+            "M9",
+            "m9",
+            "M11",
+            "m11",
+            "M13",
+            "m13",
+            "Dom9",
+            "Dom11",
+            "Dom13",
+            "M9#11",
+            "Dom9#11",
+            "Dom7b9",
+            "Dom7#9",
+            "Dom7b13",
+            "Dom7#5",
+            "Dom9b5",
+            "Dom9#5",
+            "Dom7b9#11",
+            "Dom7#9#11",
+            "Dom7b5#9",
+            "m11b5",
+            "m13b5",
+            "sus2",
+            "sus4",
+            "Dom7sus4",
+            "Dom9sus4",
+            "Dom13sus4",
+            "add4",
+            "madd9",
+            "madd11",
+            // Scales.
+            "major",
+            "chromatic",
+            "harmonic-major",
+            "ionian",
+            "dorian",
+            "phrygian",
+            "lydian",
+            "mixolydian",
+            "aeolian",
+            "locrian",
+            "minor",
+            "harmonic-minor",
+            "melodic-minor",
+            "major-pentatonic",
+            "minor-pentatonic",
+            "major-blues",
+            "minor-blues",
+            "major-b6-pentatonic",
+            "minor-6-pentatonic",
+            "altered",
+            "phrygian-dominant",
+            "locrian-#2",
+            "lydian-dominant",
+            "whole-tone",
+            "whole-half-diminished",
+            "half-whole-diminished",
+            "major-bebop",
+            "dominant-bebop",
+            "minor-bebop",
+            "double-harmonic",
+            "hungarian-minor",
+        ];
+        assert_eq!(
+            scope.bindings.len(),
+            names.len(),
+            "prelude should define exactly the table vocabulary"
+        );
+        for name in names {
+            let binding = scope
+                .lookup(name)
+                .unwrap_or_else(|| panic!("prelude is missing `{name}`"));
+            assert_eq!(binding.params, ["a"], "`{name}` should take one parameter");
+        }
+    }
+
+    #[test]
+    fn every_prelude_name_applies_to_an_argument() {
+        // Smoke test: each binding resolves at expression position and
+        // accepts its argument (exercises the awkward word forms — `M6/9`,
+        // `Dom7#9`, `locrian-#2`, … — through the real resolver).
+        let mut scope = Scope::default();
+        parse_inner(PRELUDE, &mut scope).expect("prelude must parse");
+        for binding in &scope.bindings {
+            let text = format!("{} 1", binding.name);
+            parse_with_prelude(&text).unwrap_or_else(|e| panic!("`{}` failed: {e}", binding.name));
+        }
+    }
+
+    #[test]
+    fn prelude_names_apply_like_the_direct_heads() {
+        // `m7 { 1 3 5 }` is the prelude binding applied to a sequence of
+        // roots: identical AST to the direct `Chord` form.
+        assert_eq!(
+            parse_with_prelude("m7 { 1 3 5 }").unwrap().exprs(),
+            parse("Chord 1_3b_5_7b { 1 3 5 }").unwrap().exprs()
+        );
+        // Scales desugar to mode contexts, like the `Scale` head.
+        assert_eq!(
+            parse_with_prelude("harmonic-minor { 1 2 3 }")
+                .unwrap()
+                .exprs(),
+            parse("Scale 023578B { 1 2 3 }").unwrap().exprs()
+        );
+    }
+
+    #[test]
+    fn prelude_shadows_built_in_chords_and_modes() {
+        // Mode names resolve to the prelude's `Scale` bindings with the same
+        // resolved value as the built-in `MODES` table.
+        assert_eq!(
+            parse_with_prelude("dorian 1").unwrap().exprs(),
+            parse("dorian 1").unwrap().exprs()
+        );
+        // Chord names resolve to `ChordDef::Spec` bindings instead of the
+        // built-in kinds (MIL equivalence is pinned in mul_mil.rs).
+        let mul = parse_with_prelude("M7 1").unwrap();
+        assert!(matches!(mul.exprs()[0], Expr::Chord(_)));
+        assert_ne!(mul.exprs(), parse("M7 1").unwrap().exprs());
+    }
+
+    #[test]
+    fn prelude_names_are_reserved() {
+        // Redefining a prelude name is an error (functions-plan.md decision 6).
+        let err = parse_with_prelude("let m7 = 1").unwrap_err();
+        assert!(err.contains("already defined"), "{err}");
+        let err = parse_with_prelude("let dorian a = Scale 024579B a").unwrap_err();
+        assert!(err.contains("already defined"), "{err}");
+        // `parse` stays prelude-free: prelude-only names are unknown words.
+        assert!(parse("m7 1").is_err());
+    }
+
+    #[test]
+    fn prelude_heads_need_an_argument() {
+        // A bare prelude name is a function call missing its argument.
+        let err = parse_with_prelude("m7").unwrap_err();
+        assert!(err.contains("`m7` expects 1 argument"), "{err}");
+        let err = parse_with_prelude("dorian").unwrap_err();
+        assert!(err.contains("`dorian` expects 1 argument"), "{err}");
+    }
+
+    #[test]
+    fn prelude_special_character_names_work() {
+        // `-`, `#`, and `/` are word characters (pause is the exact word
+        // `-`), so names like `M6/9`, `Dom7#9`, and `locrian-#2` work.
+        assert!(parse_with_prelude("M6/9 1").is_ok());
+        assert!(parse_with_prelude("Dom7#9 1").is_ok());
+        let mul = parse_with_prelude("locrian-#2 1").unwrap();
+        assert!(matches!(mul.exprs()[0], Expr::Context(_)));
+        // Pause is unaffected by the prelude.
+        assert_eq!(
+            parse_with_prelude("-").unwrap().exprs(),
+            parse("-").unwrap().exprs()
+        );
     }
 
     // -- `Scale` / `Chord` heads (Step 2 of functions-plan.md) ----------------

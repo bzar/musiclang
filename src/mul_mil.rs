@@ -246,6 +246,14 @@ mod tests {
         emit(&Mil::new(compile(&mul)))
     }
 
+    /// Parse MUL with the prelude loaded (the CLI path), compile to MIL, and
+    /// render as canonical MIL text.
+    fn compile_prelude_to_text(mul_text: &str) -> String {
+        let mul = crate::mul::parser::parse_with_prelude(mul_text)
+            .unwrap_or_else(|e| panic!("parse failed: {e}"));
+        emit(&Mil::new(compile(&mul)))
+    }
+
     fn note_expr(degree: u16) -> Expr {
         Expr::Literal(Literal::Notes(vec![NoteTok {
             degree,
@@ -462,6 +470,58 @@ SYNC 0 1 2 3
         assert_eq!(
             compile_to_text("let penta a = Scale 02479 a\npenta 1"),
             compile_to_text("Scale 02479 1")
+        );
+    }
+
+    // -- Prelude (Step 3 of functions-plan.md) ---------------------------------
+
+    #[test]
+    fn golden_prelude_chord_name() {
+        // `m7 { 1 3 5 }` via the prelude: every note of the argument becomes
+        // a root expanded into the minor-7 voicing.
+        assert_eq!(
+            compile_prelude_to_text("m7 { 1 3 5 }"),
+            "PLAY 0_2b_4_6b 2_4b_6_8b 4_6b_8_10b\n"
+        );
+    }
+
+    #[test]
+    fn golden_prelude_scale_name() {
+        // `harmonic-minor { 1 2 3 }` via the prelude: a mode push context.
+        assert_eq!(
+            compile_prelude_to_text("harmonic-minor { 1 2 3 }"),
+            "PUSH Mode 023578B\nPLAY 0 1 2\nPOP Mode\n"
+        );
+    }
+
+    #[test]
+    fn golden_prelude_shadowed_built_ins_compile_identically() {
+        // The prelude's `M`/`m`/`M7` and mode names shadow the built-ins;
+        // the MIL is byte-identical to the built-in form (Step 2's Spec ≡
+        // Kind equivalence, now exercised through the CLI parse path).
+        assert_eq!(
+            compile_prelude_to_text("M7 { 1 4 5 1 }"),
+            compile_to_text("M7 { 1 4 5 1 }")
+        );
+        assert_eq!(compile_prelude_to_text("M 1"), compile_to_text("M 1"));
+        assert_eq!(compile_prelude_to_text("m 2"), compile_to_text("m 2"));
+        assert_eq!(
+            compile_prelude_to_text("dorian 1"),
+            compile_to_text("dorian 1")
+        );
+        assert_eq!(compile_prelude_to_text("M 1"), "PLAY 0_2_4\n");
+    }
+
+    #[test]
+    fn golden_prelude_special_character_names() {
+        // Words with `-`, `#`, `/` resolve through the prelude like any name.
+        assert_eq!(
+            compile_prelude_to_text("Dom7#9 1"),
+            compile_to_text("Chord 1_3_5_7b_9# 1")
+        );
+        assert_eq!(
+            compile_prelude_to_text("locrian-#2 1"),
+            "PUSH Mode 023568A\nPLAY 0\nPOP Mode\n"
         );
     }
 
