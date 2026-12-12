@@ -558,6 +558,33 @@ mod tests {
     }
 
     #[test]
+    fn pentatonic_degrees_wrap_over_the_mode_length() {
+        // The MIL that `Scale 02479 { 1 2 3 4 5 6 }` compiles to (Step 2 of
+        // functions-plan.md): MUL degree 6 (MIL degree 5) wraps over the
+        // 5-note mode — the tonic an octave up — instead of running off its
+        // end. The mode digits are 0 2 4 7 9 semitones above the tonic.
+        let midi = compile(&parse("PUSH Mode 02479\nPLAY 0 1 2 3 4 5\nPOP Mode\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 60),
+                on(Channel::Ch1, 64, 62),
+                off(Channel::Ch1, 128, 62),
+                on(Channel::Ch1, 128, 64),
+                off(Channel::Ch1, 192, 64),
+                on(Channel::Ch1, 192, 67),
+                off(Channel::Ch1, 256, 67),
+                on(Channel::Ch1, 256, 69),
+                off(Channel::Ch1, 320, 69),
+                on(Channel::Ch1, 320, 72),
+                off(Channel::Ch1, 384, 72),
+            ]
+        );
+    }
+
+    #[test]
     fn extra_pops_never_reach_below_the_defaults() {
         // Hand-edited MIL can pop more than it pushes; the bottom default
         // values are never popped, so PLAY still sees the defaults.

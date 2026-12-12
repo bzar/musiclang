@@ -82,18 +82,34 @@ pub enum Expr {
     Ref(String),
 }
 
-/// A chord expression: a chord quality applied to an inner expression.
+/// A chord expression: a chord definition applied to an inner expression.
 ///
 /// Each note in `inner` is expanded into the chord's tones (see
-/// [`ChordKind`]). Degree chords `I`–`VII` (major) and `i`–`vii` (minor) are
+/// [`ChordDef`]). Degree chords `I`–`VII` (major) and `i`–`vii` (minor) are
 /// shorthand: the parser desugars them to a [`Chord`] wrapping a single note of
 /// the matching degree, e.g. `I` ≡ `M 1`, `ii` ≡ `m 2`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chord {
-    /// The chord quality applied to the inner expression.
-    pub kind: ChordKind,
+    /// The chord definition applied to the inner expression.
+    pub def: ChordDef,
     /// The wrapped expression whose played notes gain the chord tones.
     pub inner: Box<Expr>,
+}
+
+/// A chord definition: a built-in quality or an explicit note spec.
+///
+/// `Kind` covers the built-in chord names (`M`, `m`, `M7`) and the degree
+/// shorthands. `Spec` is the `_`-joined note list of the `Chord <spec>` head
+/// (Step 2 of `functions-plan.md`), stored in source form (1-based degrees
+/// with accidentals) so `--ast` dumps stay readable; the compiler maps both
+/// forms to root-relative `(degree, accidental)` offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChordDef {
+    /// A built-in chord quality (M/m/M7).
+    Kind(ChordKind),
+    /// An explicit `_`-joined note spec (`1_3b_5_7b`), as parsed by the
+    /// `Chord` head.
+    Spec(Vec<NoteTok>),
 }
 
 /// Chord quality. **To add a chord**, add a variant here and give it an
@@ -377,12 +393,12 @@ mod tests {
     fn chord_wraps_a_kind_and_an_inner_expression() {
         // `M7 { 1 4 }`: a Major7 chord around the inner sequence.
         let e = Expr::Chord(Chord {
-            kind: ChordKind::Major7,
+            def: ChordDef::Kind(ChordKind::Major7),
             inner: Box::new(Expr::Sequence(vec![note(1), note(4)])),
         });
         match e {
             Expr::Chord(c) => {
-                assert_eq!(c.kind, ChordKind::Major7);
+                assert_eq!(c.def, ChordDef::Kind(ChordKind::Major7));
                 assert!(matches!(*c.inner, Expr::Sequence(_)));
             }
             other => panic!("expected a chord, got {other:?}"),

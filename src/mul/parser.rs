@@ -30,8 +30,8 @@ use nom::{
 use crate::mil::Mode;
 
 use super::{
-    Chord, ChordKind, Context, Duration, Expr, Literal, Mul, NoteTok, Push, letter_semitones,
-    mode_by_name,
+    Chord, ChordDef, ChordKind, Context, Duration, Expr, Literal, Mul, NoteTok, Push,
+    letter_semitones, mode_by_name,
 };
 
 /// Result of a MUL parse function: the remaining input and the parsed value,
@@ -205,7 +205,7 @@ fn substitute(body: &Expr, params: &[String], args: &[Expr]) -> Expr {
             Expr::Concurrent(exprs.iter().map(|e| substitute(e, params, args)).collect())
         }
         Expr::Chord(chord) => Expr::Chord(Chord {
-            kind: chord.kind,
+            def: chord.def.clone(),
             inner: Box::new(substitute(&chord.inner, params, args)),
         }),
         Expr::Context(ctx) => Expr::Context(Context {
@@ -391,7 +391,21 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         }
         Some(WordKind::ChordName(kind)) => {
             let (input, inner) = head_arg(input, scope, params, w)?;
-            Ok((input, chord_expr(kind, inner)))
+            Ok((input, chord_expr(ChordDef::Kind(kind), inner)))
+        }
+        // `Scale`/`Chord` (Step 2 of functions-plan.md): the spec is a raw
+        // word (not an expression), then exactly one wrapped expression.
+        // `Scale` desugars to a mode-push context at parse time; `Chord`
+        // becomes a `ChordDef::Spec` chord.
+        Some(WordKind::Scale) => {
+            let (input, mode) = scale_spec(input)?;
+            let (input, inner) = head_arg(input, scope, params, w)?;
+            Ok((input, context_expr(vec![Push::Mode(mode)], inner)))
+        }
+        Some(WordKind::ChordSpec) => {
+            let (input, notes) = chord_spec(input)?;
+            let (input, inner) = head_arg(input, scope, params, w)?;
+            Ok((input, chord_expr(ChordDef::Spec(notes), inner)))
         }
         Some(WordKind::Tempo) => {
             let input = skip_ws(input);
@@ -502,9 +516,16 @@ enum WordKind {
     Degree(u16, bool),
     Mode(Mode),
     ChordName(ChordKind),
+    /// `Scale` — the hex spec word follows (Step 2 of functions-plan.md).
+    Scale,
+    /// `Chord` — the `_`-joined note spec word follows.
+    ChordSpec,
     Tempo,
     Duration(Duration),
-    Pitch { tonic: u8, octave: Option<u8> },
+    Pitch {
+        tonic: u8,
+        octave: Option<u8>,
+    },
     Pause,
 }
 
@@ -527,6 +548,10 @@ fn classify_word(w: &str) -> Option<WordKind> {
         "M7" => return Some(WordKind::ChordName(ChordKind::Major7)),
         "M" => return Some(WordKind::ChordName(ChordKind::Major)),
         "m" => return Some(WordKind::ChordName(ChordKind::Minor)),
+        // `Scale`/`Chord` (case-sensitive, Step 2 of functions-plan.md);
+        // their spec word is read next, as a raw word.
+        "Scale" => return Some(WordKind::Scale),
+        "Chord" => return Some(WordKind::ChordSpec),
         _ => {}
     }
     // Degrees (I–VII major, i–vii minor).
@@ -652,6 +677,51 @@ fn parse_note(w: &str) -> Option<NoteTok> {
     Some(NoteTok { degree, accidental })
 }
 
+/// Read the hex spec word after `Scale` and validate it with
+/// [`Mode::from_hex`] (case-insensitive, any length >= 1; Step 2 of
+/// functions-plan.md). The error points at the spec word.
+fn scale_spec<'a>(input: &'a str) -> PResult<'a, Mode> {
+    let spec_start = skip_ws(input);
+    let (input, spec) = match word(spec_start) {
+        Ok(ok) => ok,
+        Err(_) => {
+            return Err(nom::Err::Failure(MulErr::new(
+                spec_start,
+                "`Scale` expects a hex spec",
+            )));
+        }
+    };
+    match Mode::from_hex(spec) {
+        Some(mode) => Ok((input, mode)),
+        None => Err(nom::Err::Failure(MulErr::new(
+            spec_start,
+            format!("invalid hex scale spec `{spec}`"),
+        ))),
+    }
+}
+
+/// Read the `_`-joined note spec word after `Chord` and validate it with
+/// [`parse_chord_notes`]. The error points at the spec word.
+fn chord_spec<'a>(input: &'a str) -> PResult<'a, Vec<NoteTok>> {
+    let spec_start = skip_ws(input);
+    let (input, spec) = match word(spec_start) {
+        Ok(ok) => ok,
+        Err(_) => {
+            return Err(nom::Err::Failure(MulErr::new(
+                spec_start,
+                "`Chord` expects a note spec",
+            )));
+        }
+    };
+    match parse_chord_notes(spec) {
+        Some(notes) => Ok((input, notes)),
+        None => Err(nom::Err::Failure(MulErr::new(
+            spec_start,
+            format!("invalid chord spec `{spec}`"),
+        ))),
+    }
+}
+
 fn note_expr(tok: NoteTok) -> Expr {
     Expr::Literal(Literal::Notes(vec![tok]))
 }
@@ -667,7 +737,7 @@ fn degree_expr(deg: u16, minor: bool) -> Expr {
         ChordKind::Major
     };
     Expr::Chord(Chord {
-        kind,
+        def: ChordDef::Kind(kind),
         inner: Box::new(note_expr(NoteTok {
             degree: deg,
             accidental: 0,
@@ -675,9 +745,9 @@ fn degree_expr(deg: u16, minor: bool) -> Expr {
     })
 }
 
-fn chord_expr(kind: ChordKind, inner: Expr) -> Expr {
+fn chord_expr(def: ChordDef, inner: Expr) -> Expr {
     Expr::Chord(Chord {
-        kind,
+        def,
         inner: Box::new(inner),
     })
 }
@@ -697,7 +767,7 @@ fn pause_expr() -> Expr {
 mod tests {
     use super::*;
     use crate::mul::{
-        Chord, ChordKind, Context, Duration, Expr, Literal, NoteTok, Push, mode_by_name,
+        Chord, ChordDef, ChordKind, Context, Duration, Expr, Literal, NoteTok, Push, mode_by_name,
     };
 
     #[test]
@@ -783,7 +853,7 @@ mod tests {
         assert_eq!(
             mul.exprs(),
             &[Expr::Chord(Chord {
-                kind: ChordKind::Major,
+                def: ChordDef::Kind(ChordKind::Major),
                 inner: Box::new(note(1, 0)),
             })]
         );
@@ -795,7 +865,7 @@ mod tests {
         assert_eq!(
             mul.exprs(),
             &[Expr::Chord(Chord {
-                kind: ChordKind::Minor,
+                def: ChordDef::Kind(ChordKind::Minor),
                 inner: Box::new(note(2, 0)),
             })]
         );
@@ -839,7 +909,7 @@ mod tests {
         assert_eq!(
             mul.exprs(),
             &[Expr::Chord(Chord {
-                kind: ChordKind::Major7,
+                def: ChordDef::Kind(ChordKind::Major7),
                 inner: Box::new(Expr::Sequence(vec![
                     note(1, 0),
                     note(4, 0),
@@ -1159,7 +1229,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Chord(Chord {
-                kind: ChordKind::Major7,
+                def: ChordDef::Kind(ChordKind::Major7),
                 inner: Box::new(note(1, 0)),
             })]
         );
@@ -1184,7 +1254,7 @@ G major {
             &[Expr::Context(Context {
                 pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
                 inner: Box::new(Expr::Chord(Chord {
-                    kind: ChordKind::Major7,
+                    def: ChordDef::Kind(ChordKind::Major7),
                     inner: Box::new(note(1, 0)),
                 })),
             })]
@@ -1207,7 +1277,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Chord(Chord {
-                kind: ChordKind::Major7,
+                def: ChordDef::Kind(ChordKind::Major7),
                 inner: Box::new(note(1, 0)),
             })]
         );
@@ -1220,7 +1290,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Chord(Chord {
-                kind: ChordKind::Major,
+                def: ChordDef::Kind(ChordKind::Major),
                 inner: Box::new(note(2, 0)),
             })]
         );
@@ -1348,16 +1418,110 @@ G major {
         assert!(parse_with_prelude("let x = 1\nlet x = 2").is_err());
     }
 
+    // -- `Scale` / `Chord` heads (Step 2 of functions-plan.md) ----------------
+
+    #[test]
+    fn parses_a_scale_head_as_a_mode_context() {
+        // `Scale` desugars at parse time to the same AST as the named mode.
+        let spec = parse("Scale 023579A { 1 3 5 }").unwrap();
+        let named = parse("dorian { 1 3 5 }").unwrap();
+        assert_eq!(spec.exprs(), named.exprs());
+        // Hex digits are case-insensitive.
+        let lower = parse("Scale 023579a 1").unwrap();
+        assert_eq!(lower.exprs(), parse("dorian 1").unwrap().exprs());
+    }
+
+    #[test]
+    fn parses_a_chord_spec_head() {
+        // `Chord 1_3b_5 1`: the spec is stored as source-form NoteToks.
+        let mul = parse("Chord 1_3b_5 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Chord(Chord {
+                def: ChordDef::Spec(vec![
+                    NoteTok {
+                        degree: 1,
+                        accidental: 0
+                    },
+                    NoteTok {
+                        degree: 3,
+                        accidental: -1
+                    },
+                    NoteTok {
+                        degree: 5,
+                        accidental: 0
+                    },
+                ]),
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn scale_and_chord_heads_are_case_sensitive() {
+        // Lowercase words are not the built-in heads.
+        assert!(parse("scale 024579B 1").is_err());
+        assert!(parse("chord 1_3 1").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_scale_and_chord_specs() {
+        assert!(parse("Scale xyz 1").is_err()); // bad hex
+        assert!(parse("Scale { 1 }").is_err()); // the spec is a raw word
+        assert!(parse("Scale").is_err()); // missing spec
+        assert!(parse("Scale 02479").is_err()); // missing expression
+        assert!(parse("Chord 1_b 1").is_err()); // bad note list
+        assert!(parse("Chord 1_3").is_err()); // missing expression
+    }
+
+    #[test]
+    fn scale_and_chord_errors_point_at_the_spec() {
+        let err = parse("Scale xyz 1").unwrap_err();
+        assert!(err.contains("invalid hex scale spec `xyz`"), "{err}");
+        let err = parse("Chord 1_b 1").unwrap_err();
+        assert!(err.contains("invalid chord spec `1_b`"), "{err}");
+    }
+
+    #[test]
+    fn let_bodies_can_use_chord_and_scale_heads() {
+        // `let m7 a = Chord 1_3b_5_7b a` + `m7 1` (the Step 3 prelude shape).
+        let mul = parse("let m7 a = Chord 1_3b_5_7b a\nm7 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Chord(Chord {
+                def: ChordDef::Spec(vec![
+                    NoteTok {
+                        degree: 1,
+                        accidental: 0
+                    },
+                    NoteTok {
+                        degree: 3,
+                        accidental: -1
+                    },
+                    NoteTok {
+                        degree: 5,
+                        accidental: 0
+                    },
+                    NoteTok {
+                        degree: 7,
+                        accidental: -1
+                    },
+                ]),
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
     fn major(deg: u16) -> Expr {
         Expr::Chord(Chord {
-            kind: ChordKind::Major,
+            def: ChordDef::Kind(ChordKind::Major),
             inner: Box::new(note(deg, 0)),
         })
     }
 
     fn minor(deg: u16) -> Expr {
         Expr::Chord(Chord {
-            kind: ChordKind::Minor,
+            def: ChordDef::Kind(ChordKind::Minor),
             inner: Box::new(note(deg, 0)),
         })
     }

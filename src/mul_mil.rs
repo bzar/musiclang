@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 
 use crate::mil::{Note, PlayEvent, Stack, Statement, Value};
-use crate::mul::{ChordKind, Context, Expr, Literal, Mul, NoteTok, Push};
+use crate::mul::{ChordDef, ChordKind, Context, Expr, Literal, Mul, NoteTok, Push};
 
 /// Compile a MUL program into MIL statements.
 pub fn compile(mul: &Mul) -> Vec<Statement> {
@@ -88,7 +88,7 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
         Expr::Concurrent(exprs) => compile_concurrent(exprs, state),
         Expr::Chord(chord) => {
             let mut out = compile_expr(&chord.inner, state);
-            expand_chord(&mut out, chord.kind);
+            expand_chord(&mut out, &def_offsets(&chord.def));
             out
         }
         Expr::Context(ctx) => compile_context(ctx, state),
@@ -195,10 +195,22 @@ fn chord_offsets(kind: ChordKind) -> &'static [(i16, i8)] {
     }
 }
 
+/// The offsets for a [`ChordDef`] (Step 2 of functions-plan.md): `Kind` uses
+/// the static [`chord_offsets`] table; `Spec` maps each note to
+/// `(degree − 1, accidental)` — the same representation.
+fn def_offsets(def: &ChordDef) -> Vec<(i16, i8)> {
+    match def {
+        ChordDef::Kind(kind) => chord_offsets(*kind).to_vec(),
+        ChordDef::Spec(notes) => notes
+            .iter()
+            .map(|n| ((n.degree as i16).saturating_sub(1), n.accidental))
+            .collect(),
+    }
+}
+
 /// Expand every played note in `out` into its chord tones. Pauses are
 /// unaffected; `PUSH`/`POP`/`SYNC` statements pass through untouched.
-fn expand_chord(out: &mut [Statement], kind: ChordKind) {
-    let offsets = chord_offsets(kind);
+fn expand_chord(out: &mut [Statement], offsets: &[(i16, i8)]) {
     for statement in out.iter_mut() {
         let Statement::Play(events) = statement else {
             continue;
@@ -380,6 +392,76 @@ SYNC 0 1 2 3
         assert_eq!(
             compile_to_text("let c = { 1 3 5 }\n{ 1 c 3 }"),
             "PLAY 0\nPLAY 0 2 4\nPLAY 2\n"
+        );
+    }
+
+    // -- `Scale` / `Chord` heads (Step 2 of functions-plan.md) ----------------
+
+    #[test]
+    fn golden_chord_spec_matches_the_equivalent_kind() {
+        // `Chord 1_3_5 { 1 4 5 1 }` is byte-identical to `M { 1 4 5 1 }`.
+        assert_eq!(
+            compile_to_text("Chord 1_3_5 { 1 4 5 1 }"),
+            compile_to_text("M { 1 4 5 1 }")
+        );
+        assert_eq!(
+            compile_to_text("Chord 1_3_5 { 1 4 5 1 }"),
+            "PLAY 0_2_4 3_5_7 4_6_8 0_2_4\n"
+        );
+    }
+
+    #[test]
+    fn golden_chord_spec_voicings() {
+        // A minor-7 spec (`1_3b_5_7b`): offsets (degree − 1, accidental).
+        assert_eq!(compile_to_text("Chord 1_3b_5_7b { 1 }"), "PLAY 0_2b_4_6b\n");
+        // Single-note spec: the root voicing is unchanged.
+        assert_eq!(compile_to_text("Chord 1 { 1 4 }"), "PLAY 0 3\n");
+    }
+
+    #[test]
+    fn golden_scale_matches_the_named_mode() {
+        // `Scale 023579A { 1 3 5 }` is byte-identical to `dorian { 1 3 5 }`.
+        assert_eq!(
+            compile_to_text("Scale 023579A { 1 3 5 }"),
+            compile_to_text("dorian { 1 3 5 }")
+        );
+        assert_eq!(
+            compile_to_text("Scale 023579A { 1 3 5 }"),
+            "PUSH Mode 023579A\nPLAY 0 2 4\nPOP Mode\n"
+        );
+    }
+
+    #[test]
+    fn golden_scale_spec_edge_forms() {
+        // Pentatonic: variable-length modes work (Mode is a digit vector).
+        assert_eq!(
+            compile_to_text("Scale 02479 { 1 2 3 4 5 6 }"),
+            "PUSH Mode 02479\nPLAY 0 1 2 3 4 5\nPOP Mode\n"
+        );
+        // Chromatic spec (all 16 hex digits).
+        assert_eq!(
+            compile_to_text("Scale 0123456789ABCDEF 1"),
+            "PUSH Mode 0123456789ABCDEF\nPLAY 0\nPOP Mode\n"
+        );
+    }
+
+    #[test]
+    fn golden_let_with_chord_and_scale_heads() {
+        // The Step 3 prelude shape: `let m7 a = Chord 1_3b_5_7b a` applied to
+        // a sequence of roots, identical to the direct `Chord` form.
+        let sugar = "let m7 a = Chord 1_3b_5_7b a\nm7 { 1 4 5 1 }";
+        assert_eq!(
+            compile_to_text(sugar),
+            compile_to_text("Chord 1_3b_5_7b { 1 4 5 1 }")
+        );
+        assert_eq!(
+            compile_to_text(sugar),
+            "PLAY 0_2b_4_6b 3_5b_7_9b 4_6b_8_10b 0_2b_4_6b\n"
+        );
+        // Scales work the same way.
+        assert_eq!(
+            compile_to_text("let penta a = Scale 02479 a\npenta 1"),
+            compile_to_text("Scale 02479 1")
         );
     }
 
@@ -706,6 +788,10 @@ SYNC 0 1 2
             "let f a = dorian a\nf { 1 2 }",
             "let f a = M [ 1 2 ]\nf 1",
             "let f a = tempo 60 1/4 a\nf { 1 2 3 }",
+            // `Scale`/`Chord` heads (functions-plan.md Step 2).
+            "Scale 02479 { 1 2 3 }",
+            "Chord 1_3b_5_7b { 1 - 5 }",
+            "let m7 a = Chord 1_3b_5_7b a\nm7 { 1 4 5 1 }",
         ] {
             assert_balanced(text);
         }
