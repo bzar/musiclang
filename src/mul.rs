@@ -9,11 +9,11 @@
 //! MUL is meant to grow (more chords, more modes, ...). The extension points
 //! are kept small and data-driven so adding a feature is a local change:
 //!
-//! - **New scale modes**: add a row to [`MODES`] (name → hex digits).
-//!   [`mode_by_name`] and the parser pick it up automatically; nothing else
-//!   changes.
-//! - **New chord qualities**: add a variant to [`ChordKind`] and give it an
-//!   interval pattern in the MUL → MIL compiler ([`crate::mul_mil`]).
+//! - **New scale modes / chord qualities**: add a `let` line to the built-in
+//!   prelude (`src/mul/prelude.mul`) over the `Scale` and `Chord` primitives
+//!   — e.g. `let alt a = Scale 013468A a` or `let m7 a = Chord 1_3b_5_7b a`.
+//!   The vocabulary is pure prelude sugar; the base language has no mode or
+//!   chord tables.
 //! - **New context expressions** (tempo-like settings): add a variant to
 //!   [`Push`].
 //! - **New expression forms**: add a variant to [`Expr`].
@@ -21,7 +21,8 @@
 //! The AST is *semantic*: surface forms such as mode names (`dorian`) and
 //! pitch names (`C4`) are resolved to values (hex modes, semitone tonics) as
 //! they are built, so the compiler works with resolved data rather than
-//! strings.
+//! strings. Chord definitions are the exception: specs stay in source form
+//! (1-based degrees with accidentals) so `--ast` dumps stay readable.
 
 use crate::mil::Mode;
 
@@ -69,7 +70,10 @@ pub enum Expr {
     /// `[ ... ]` concurrent block; each expression is assigned its own track
     /// and the tracks are synced with the current one (see SPEC.md).
     Concurrent(Vec<Expr>),
-    /// A chord expression (M/m/M7 or I–VII/i–vii) wrapping an inner expression.
+    /// A chord expression wrapping an inner expression: every played note of
+    /// the inner expression is expanded into the chord's tones. The chord
+    /// vocabulary (`M`/`m`/`M7`, `m7`, `Dom7#9`, `I`–`vii`, ...) lives in the
+    /// prelude, defined over the `Chord <spec>` primitive.
     Chord(Chord),
     /// A context expression (mode, tonic, tempo, duration, ...) that pushes
     /// stack values, wraps an inner expression, then pops them.
@@ -82,46 +86,19 @@ pub enum Expr {
     Ref(String),
 }
 
-/// A chord expression: a chord definition applied to an inner expression.
+/// A chord expression: a note spec applied to an inner expression.
 ///
-/// Each note in `inner` is expanded into the chord's tones (see
-/// [`ChordDef`]). Degree chords `I`–`VII` (major) and `i`–`vii` (minor) are
-/// shorthand: the parser desugars them to a [`Chord`] wrapping a single note of
-/// the matching degree, e.g. `I` ≡ `M 1`, `ii` ≡ `m 2`.
+/// Each note in `inner` is expanded into the chord's tones. `spec` lists the
+/// tones root-relative, in the same notation as `_` chords (1-based degrees
+/// with `#`/`b` accidentals): `1_3b_5_7b` is a minor 7th chord, `1_3_5` a
+/// major triad. The degree chords `I`–`VII` (major) and `i`–`vii` (minor)
+/// are prelude constants over this form: `I` ≡ `Chord 1_3_5 1` ≡ `M 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chord {
-    /// The chord definition applied to the inner expression.
-    pub def: ChordDef,
+    /// The root-relative tone spec of the chord (`1_3b_5_7b` → four notes).
+    pub spec: Vec<NoteTok>,
     /// The wrapped expression whose played notes gain the chord tones.
     pub inner: Box<Expr>,
-}
-
-/// A chord definition: a built-in quality or an explicit note spec.
-///
-/// `Kind` covers the built-in chord names (`M`, `m`, `M7`) and the degree
-/// shorthands. `Spec` is the `_`-joined note list of the `Chord <spec>` head
-/// (Step 2 of `functions-plan.md`), stored in source form (1-based degrees
-/// with accidentals) so `--ast` dumps stay readable; the compiler maps both
-/// forms to root-relative `(degree, accidental)` offsets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChordDef {
-    /// A built-in chord quality (M/m/M7).
-    Kind(ChordKind),
-    /// An explicit `_`-joined note spec (`1_3b_5_7b`), as parsed by the
-    /// `Chord` head.
-    Spec(Vec<NoteTok>),
-}
-
-/// Chord quality. **To add a chord**, add a variant here and give it an
-/// interval pattern in the MUL → MIL compiler ([`crate::mul_mil`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ChordKind {
-    /// `M` — major triad.
-    Major,
-    /// `m` — minor triad.
-    Minor,
-    /// `M7` — major seventh chord.
-    Major7,
 }
 
 /// A context expression: pushes one or more stack values, wraps an inner
@@ -218,34 +195,6 @@ impl Duration {
     }
 }
 
-/// Named scale modes: MUL keyword → MIL hex digits (semitone offsets from the
-/// tonic). **To add a mode**, add a row here; [`mode_by_name`] picks it up
-/// automatically.
-///
-/// The seven diatonic modes, plus the common `major`/`minor` aliases for
-/// ionian/aeolian.
-pub const MODES: &[(&str, &str)] = &[
-    ("ionian", "024579B"),
-    ("major", "024579B"),
-    ("dorian", "023579A"),
-    ("phrygian", "013578A"),
-    ("lydian", "024679B"),
-    ("mixolydian", "024579A"),
-    ("aeolian", "023578A"),
-    ("minor", "023578A"),
-    ("locrian", "013568A"),
-];
-
-/// Look up a named mode (case-insensitive), returning the resolved [`Mode`].
-///
-/// Returns `None` for an unknown name.
-pub fn mode_by_name(name: &str) -> Option<Mode> {
-    MODES
-        .iter()
-        .find(|(mode, _)| mode.eq_ignore_ascii_case(name))
-        .and_then(|(_, hex)| Mode::from_hex(hex))
-}
-
 /// Natural pitch letters → semitone offset above C. Sharps/flats are this plus
 /// the accidental; the parser (Step 6) resolves full pitch names like `A#3`.
 pub const LETTER_SEMITONES: &[(char, u8)] = &[
@@ -288,48 +237,6 @@ mod tests {
             pushes,
             inner: Box::new(inner),
         })
-    }
-
-    #[test]
-    fn mode_table_hex_values_are_exhaustive() {
-        // Every diatonic mode resolves to its expected semitone pattern.
-        let expected = [
-            ("ionian", "024579B"),
-            ("dorian", "023579A"),
-            ("phrygian", "013578A"),
-            ("lydian", "024679B"),
-            ("mixolydian", "024579A"),
-            ("aeolian", "023578A"),
-            ("locrian", "013568A"),
-        ];
-        for (name, hex) in expected {
-            let mode = mode_by_name(name).unwrap_or_else(|| panic!("missing mode {name}"));
-            assert_eq!(mode.to_hex(), hex, "{name}");
-            assert_eq!(mode.len(), 7, "{name} should be a 7-note mode");
-        }
-    }
-
-    #[test]
-    fn mode_aliases_match_their_canonical_mode() {
-        assert_eq!(mode_by_name("major"), mode_by_name("ionian"));
-        assert_eq!(mode_by_name("minor"), mode_by_name("aeolian"));
-        assert_eq!(mode_by_name("major").unwrap(), Mode::default());
-    }
-
-    #[test]
-    fn mode_lookup_is_case_insensitive_and_rejects_unknown() {
-        assert_eq!(mode_by_name("DORIAN"), mode_by_name("dorian"));
-        assert_eq!(mode_by_name("Dorian"), mode_by_name("dorian"));
-        assert!(mode_by_name("lydian ").is_none());
-        assert!(mode_by_name("superlocrian").is_none());
-    }
-
-    #[test]
-    fn every_mode_entry_is_valid_hex() {
-        for (name, hex) in MODES {
-            let mode = Mode::from_hex(hex).unwrap_or_else(|| panic!("invalid hex for {name}"));
-            assert_eq!(mode.to_hex(), hex.to_ascii_uppercase(), "{name}");
-        }
     }
 
     #[test]
@@ -383,22 +290,33 @@ mod tests {
     }
 
     #[test]
-    fn chord_kinds_are_distinct() {
-        assert_ne!(ChordKind::Major, ChordKind::Minor);
-        assert_ne!(ChordKind::Minor, ChordKind::Major7);
-        assert_ne!(ChordKind::Major, ChordKind::Major7);
-    }
-
-    #[test]
-    fn chord_wraps_a_kind_and_an_inner_expression() {
-        // `M7 { 1 4 }`: a Major7 chord around the inner sequence.
+    fn chord_wraps_a_spec_and_an_inner_expression() {
+        // `M7 { 1 4 }` (a prelude definition over `Chord 1_3_5_7`): a major
+        // seventh spec around the inner sequence.
         let e = Expr::Chord(Chord {
-            def: ChordDef::Kind(ChordKind::Major7),
+            spec: vec![
+                NoteTok {
+                    degree: 1,
+                    accidental: 0,
+                },
+                NoteTok {
+                    degree: 3,
+                    accidental: 0,
+                },
+                NoteTok {
+                    degree: 5,
+                    accidental: 0,
+                },
+                NoteTok {
+                    degree: 7,
+                    accidental: 0,
+                },
+            ],
             inner: Box::new(Expr::Sequence(vec![note(1), note(4)])),
         });
         match e {
             Expr::Chord(c) => {
-                assert_eq!(c.def, ChordDef::Kind(ChordKind::Major7));
+                assert_eq!(c.spec.len(), 4);
                 assert!(matches!(*c.inner, Expr::Sequence(_)));
             }
             other => panic!("expected a chord, got {other:?}"),
@@ -458,7 +376,7 @@ mod tests {
             ctx(vec![Push::Duration(Duration::new(1, 2))], note(1)),
         ]);
         let expr = ctx(
-            vec![Push::Mode(mode_by_name("dorian").unwrap())],
+            vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
             ctx(
                 vec![Push::Tonic(5), Push::Octave(5)],
                 ctx(
@@ -474,7 +392,7 @@ mod tests {
         };
         assert_eq!(
             outer.pushes,
-            vec![Push::Mode(mode_by_name("dorian").unwrap())]
+            vec![Push::Mode(Mode::from_hex("023579A").unwrap())]
         );
 
         let Expr::Context(tonic) = &*outer.inner else {

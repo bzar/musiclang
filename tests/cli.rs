@@ -175,7 +175,7 @@ POP Mode
 
 #[test]
 fn prelude_names_survive_the_midi_path() {
-    // MUL -> MIDI end to end with prelude names (and a shadowed built-in).
+    // MUL -> MIDI end to end with prelude chord names.
     let run = run(&["-o", "-"], b"C4 1/4 { m7 1 Dom7#9 3 sus4 5 }\n");
     assert!(run.success, "stderr: {}", run.stderr);
     assert_smf(&run.stdout);

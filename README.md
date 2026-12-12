@@ -54,12 +54,19 @@ usage error.
   (`1_3_5`).
 - `{ ... }` groups a sequence; `[ ... ]` runs expressions concurrently, each
   on its own track.
-- Chord expressions wrap the following expression: `M`/`m`/`M7` for major,
-  minor, and major seventh chords, and `I`–`VII`/`i`–`vii` as shorthand for
-  `M <degree>`/`m <degree>`.
+- Chord expressions wrap the following expression, expanding every note into
+  a chord: the general `Chord <spec> <expr>` primitive plus the prelude's
+  vocabulary (`M`/`m`/`M7`, `m7`, `Dom7#9`, `sus4`, …, and the degree
+  shorthands `I`–`VII`/`i`–`vii`).
 - Context expressions push stack values around the following expression:
-  mode names (`major`, `dorian`, ...), pitch names (`F5` → Tonic + Octave),
-  `tempo 60`, and durations (`1/4`, `1/2` ... fractions of a whole note).
+  the general `Scale <hex> <expr>` primitive, mode names (`major`, `dorian`,
+  ...), pitch names (`F5` → Tonic + Octave), `tempo 60`, and durations
+  (`1/4`, `1/2` ... fractions of a whole note).
+- Top-level `let` items define constants and functions as parse-time sugar
+  (`let m7 a = Chord 1_3b_5_7b a`). The built-in prelude
+  (`src/mul/prelude.mul`, always loaded for MUL inputs) uses them for the
+  whole chord/scale vocabulary: 54 chords, 31 scales, and the degree
+  shorthands — the base language itself has no mode or chord tables.
 
 **MIL** is a flat statement list executed against seven value stacks (Mode,
 Tonic, Octave, Duration, Tempo, Instrument, Track) with defaults per
@@ -82,6 +89,7 @@ The `examples/` directory holds fixtures with their expected MIL output
 | `twinkle.mul` | Twinkle Twinkle Little Star in F major: contexts (`major`, `F5`, `tempo`, `1/4`) and a trailing long note (`1/2 1`). |
 | `chords.mul` | Chord syntax: `_`-joined notes (`1_3_5`), a wrapped `M7` chord, and a minor chord (`m 2`). |
 | `duet.mul` | Concurrency: the SPEC's `[ ... ]` example — a melody and a chord progression (I ii iii ...) on separate tracks, synced around the block. |
+| `prelude.mul` | Prelude vocabulary: a `harmonic-minor` phrase using prelude chord names (`m7`, `Dom7#9`, `sus4`) and a degree constant (`I`). |
 
 To hear a fixture, compile it to MIDI and play the result with any MIDI
 player (e.g. `timidity`, `fluidsynth`, or a DAW):
@@ -115,6 +123,7 @@ Dependencies: [clap](https://crates.io/crates/clap) (CLI),
 |---|---|
 | `src/main.rs`, `src/cli.rs` | Thin binary; clap CLI, I/O, format dispatch |
 | `src/mul.rs`, `src/mul/parser.rs` | MUL domain types (AST) + nom parser |
+| `src/mul/prelude.mul` | Built-in prelude: the chord/scale/degree vocabulary as `let` definitions, always loaded for MUL inputs |
 | `src/mil.rs`, `src/mil/parser.rs`, `src/mil/emit.rs` | MIL domain types + nom parser + text printer |
 | `src/mul_mil.rs` | Sans-io compiler: MUL AST → MIL statements |
 | `src/mil_midi.rs` | Sans-io compiler: MIL statements → MIDI events + SMF writer |

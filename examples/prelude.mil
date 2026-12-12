@@ -1,0 +1,13 @@
+PUSH Tonic 0
+PUSH Octave 4
+PUSH Mode 023578B
+PUSH Duration 64
+PLAY 0_2b_4_6b
+PLAY 3_5_7_9b_11#
+PLAY 4_7_8
+PLAY 0_2b_4_6b
+PLAY 0_2_4
+POP Duration
+POP Mode
+POP Octave
+POP Tonic

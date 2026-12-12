@@ -141,9 +141,60 @@ Notes can be modified by a set number of semitones using `#` and `b` after the i
 
 If several notes are combined with `_` to form chords, they are evaluated with the same context.
 
-Named chords have expressions, like `M <expr>`, `M7 <expr>` and `m <expr>` for major, major 7th and minor chords.
+Named chords take an expression, like `M <expr>`, `m <expr>` and `M7 <expr>` for major, minor and major 7th chords: every note of the wrapped expression becomes a chord root. The full chord vocabulary — `m7`, `Dom7#9`, `sus4` and 50 more — comes from the built-in prelude (see below), which defines them over the general `Chord` primitive.
 
-Chrods can even also be expressed with I-VII for major chords and i-vii for minor chords. These compile to `M <number>` and `m <number>`.
+Chords can even be expressed with `I`–`VII` for major chords and `i`–`vii` for minor chords. These are prelude constants: `I` is the major chord on degree 1 (`M 1`), `ii` the minor chord on degree 2 (`m 2`), and so on.
+
+### Scale and Chord expressions
+
+Two general primitives express every scale and chord; the vocabulary above is sugar over them.
+
+`Scale <hex> <expr>` pushes a mode around the wrapped expression, like a mode name does. `<hex>` lists the scale's semitone offsets from the tonic as hexadecimal digits, one digit per note — any length works (7 for the diatonic modes, 5 for pentatonics, 16 for chromatic). `Scale 023579A { 1 3 5 }` is exactly what the prelude's `dorian` expands to:
+
+```MIL
+PUSH Mode 023579A
+PLAY 0 2 4
+POP Mode
+```
+
+`Chord <spec> <expr>` expands every note of the wrapped expression into a chord. `<spec>` is a `_`-joined note list relative to the root, in the same notation as `_` chords (1-based degrees with `#`/`b` accidentals):
+
+```MUL
+Chord 1_3b_5_7b { 1 4 5 1 }
+```
+
+```MIL
+PLAY 0_2b_4_6b 3_5b_7_9b 4_6b_8_10b 0_2b_4_6b
+```
+
+### `let` definitions
+
+Top-level `let` items define constants and functions as pure syntactic sugar: a use of a defined name is replaced by its body at parse time (substitution, not evaluation — the MIL never sees the sugar).
+
+```MUL
+let m7 a = Chord 1_3b_5_7b a
+m7 { 1 4 5 1 }
+```
+
+compiles to the same MIL as the hand-written `Chord 1_3b_5_7b { 1 4 5 1 }`.
+
+- A name with no parameters is a *constant*: `let I = M 1` clones its body at every use and never consumes a following expression.
+- A name with parameters is a *function*: each use consumes exactly as many following expressions as the function has parameters, substituted structurally for them.
+- Names are case-sensitive and start with a letter or `_`; `let` and `=` are reserved. A name must be defined before use (no recursion), duplicates are an error, and `let` items are top-level only.
+- Parameters shadow outer definitions and are leaves, not heads: the body of `let f a = a 1` is just `a` (the pitch A), with `1` a separate expression.
+- Heads need their argument, so `let q = 1/4` is a parse error; write `let q a = 1/4 a` instead.
+- There are no higher-order functions: `let g = f` fails for a function `f` (it wants an argument). Alias with eta-expansion: `let g a = f a`.
+- Substitution respects expression boundaries: a run of plain notes folds into a single `PLAY`, but a reference whose body is a compound expression (like `let c = { 1 3 5 }` used in `{ 1 c 3 }`) compiles as its own `PLAY`.
+
+Prelude names are reserved: a user file redefining one is an error.
+
+### Prelude
+
+Every MUL file compiled by `mlc` is parsed against a built-in prelude (`src/mul/prelude.mul`), a list of `let` definitions covering the chord and scale vocabulary: 54 chords (`M`, `m`, `M7`, `m7`, `Dom7#9`, `sus4`, …), 31 scales (`major`, `dorian`, `harmonic-minor`, `major-pentatonic`, …), and the degree shorthands `I`–`VII`/`i`–`vii`.
+
+The parameter `a` supplies the chord root or the scale context — a single note or degree (`m7 1`), or a sequence whose every note becomes a root (`m7 { 1 4 5 1 }`). A bare `m7` with no argument is an error.
+
+The base language has no mode or chord tables: `dorian`, `M7` and `I` are prelude definitions over the `Scale`/`Chord` primitives and compile to identical MIL.
 
 ## Examples
 

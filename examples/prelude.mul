@@ -1,0 +1,7 @@
+C4 harmonic-minor 1/4 {
+  m7 1
+  Dom7#9 4
+  sus4 5
+  m7 1
+  I
+}

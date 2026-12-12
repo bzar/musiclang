@@ -9,7 +9,7 @@
 //! - Notes convert from 1-based MUL degrees to 0-based MIL degrees; `_`
 //!   literals become one multi-note `PLAY` event.
 //! - Chords expand every played note into its chord tones (scale-degree
-//!   offsets from the root; see [`chord_offsets`]). Pauses carry no degree
+//!   offsets from the root; see [`spec_offsets`]). Pauses carry no degree
 //!   and pass through unchanged.
 //! - `[ ]` blocks allocate unused tracks, `SYNC` the current track with the
 //!   allocated ones, compile each expression under its own `PUSH Track`/
@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 
 use crate::mil::{Note, PlayEvent, Stack, Statement, Value};
-use crate::mul::{ChordDef, ChordKind, Context, Expr, Literal, Mul, NoteTok, Push};
+use crate::mul::{Context, Expr, Literal, Mul, NoteTok, Push};
 
 /// Compile a MUL program into MIL statements.
 pub fn compile(mul: &Mul) -> Vec<Statement> {
@@ -88,7 +88,7 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
         Expr::Concurrent(exprs) => compile_concurrent(exprs, state),
         Expr::Chord(chord) => {
             let mut out = compile_expr(&chord.inner, state);
-            expand_chord(&mut out, &def_offsets(&chord.def));
+            expand_chord(&mut out, &spec_offsets(&chord.spec));
             out
         }
         Expr::Context(ctx) => compile_context(ctx, state),
@@ -184,28 +184,14 @@ fn compile_concurrent(exprs: &[Expr], state: &mut State) -> Vec<Statement> {
 }
 
 /// Chord tones as (degree, accidental) offsets from the root note, added to
-/// each compiled note. Minor flattens the third (`m 1` -> `0_2b_4`).
-/// **To add a chord**, extend [`ChordKind`] (see the MUL module docs) and
-/// add its interval pattern here.
-fn chord_offsets(kind: ChordKind) -> &'static [(i16, i8)] {
-    match kind {
-        ChordKind::Major => &[(0, 0), (2, 0), (4, 0)],
-        ChordKind::Minor => &[(0, 0), (2, -1), (4, 0)],
-        ChordKind::Major7 => &[(0, 0), (2, 0), (4, 0), (6, 0)],
-    }
-}
-
-/// The offsets for a [`ChordDef`] (Step 2 of functions-plan.md): `Kind` uses
-/// the static [`chord_offsets`] table; `Spec` maps each note to
-/// `(degree − 1, accidental)` — the same representation.
-fn def_offsets(def: &ChordDef) -> Vec<(i16, i8)> {
-    match def {
-        ChordDef::Kind(kind) => chord_offsets(*kind).to_vec(),
-        ChordDef::Spec(notes) => notes
-            .iter()
-            .map(|n| ((n.degree as i16).saturating_sub(1), n.accidental))
-            .collect(),
-    }
+/// each played note: every spec note maps to `(degree − 1, accidental)` —
+/// `1_3b_5` → `[(0, 0), (2, -1), (4, 0)]`. **To add a chord**, add a `let`
+/// line to the prelude over the `Chord` primitive (see the MUL module docs);
+/// the compiler needs no changes.
+fn spec_offsets(spec: &[NoteTok]) -> Vec<(i16, i8)> {
+    spec.iter()
+        .map(|n| ((n.degree as i16).saturating_sub(1), n.accidental))
+        .collect()
 }
 
 /// Expand every played note in `out` into its chord tones. Pauses are
@@ -238,19 +224,12 @@ mod tests {
     use super::*;
     use crate::mil::Mil;
     use crate::mil::emit::emit;
-    use crate::mul::parser::parse;
-
-    /// Parse MUL, compile to MIL, and render as canonical MIL text.
-    fn compile_to_text(mul_text: &str) -> String {
-        let mul = parse(mul_text).unwrap_or_else(|e| panic!("parse failed: {e}"));
-        emit(&Mil::new(compile(&mul)))
-    }
+    use crate::mul::parser::parse_with_prelude;
 
     /// Parse MUL with the prelude loaded (the CLI path), compile to MIL, and
     /// render as canonical MIL text.
-    fn compile_prelude_to_text(mul_text: &str) -> String {
-        let mul = crate::mul::parser::parse_with_prelude(mul_text)
-            .unwrap_or_else(|e| panic!("parse failed: {e}"));
+    fn compile_to_text(mul_text: &str) -> String {
+        let mul = parse_with_prelude(mul_text).unwrap_or_else(|e| panic!("parse failed: {e}"));
         emit(&Mil::new(compile(&mul)))
     }
 
@@ -406,8 +385,9 @@ SYNC 0 1 2 3
     // -- `Scale` / `Chord` heads (Step 2 of functions-plan.md) ----------------
 
     #[test]
-    fn golden_chord_spec_matches_the_equivalent_kind() {
-        // `Chord 1_3_5 { 1 4 5 1 }` is byte-identical to `M { 1 4 5 1 }`.
+    fn golden_chord_spec_matches_the_named_chord() {
+        // `Chord 1_3_5 { 1 4 5 1 }` is byte-identical to the prelude's
+        // named chord `M { 1 4 5 1 }`.
         assert_eq!(
             compile_to_text("Chord 1_3_5 { 1 4 5 1 }"),
             compile_to_text("M { 1 4 5 1 }")
@@ -455,9 +435,10 @@ SYNC 0 1 2 3
 
     #[test]
     fn golden_let_with_chord_and_scale_heads() {
-        // The Step 3 prelude shape: `let m7 a = Chord 1_3b_5_7b a` applied to
-        // a sequence of roots, identical to the direct `Chord` form.
-        let sugar = "let m7 a = Chord 1_3b_5_7b a\nm7 { 1 4 5 1 }";
+        // The prelude's own shape, under a user name (`m7` itself is
+        // reserved): `let my7 a = Chord 1_3b_5_7b a` applied to a sequence
+        // of roots, identical to the direct `Chord` form.
+        let sugar = "let my7 a = Chord 1_3b_5_7b a\nmy7 { 1 4 5 1 }";
         assert_eq!(
             compile_to_text(sugar),
             compile_to_text("Chord 1_3b_5_7b { 1 4 5 1 }")
@@ -473,14 +454,14 @@ SYNC 0 1 2 3
         );
     }
 
-    // -- Prelude (Step 3 of functions-plan.md) ---------------------------------
+    // -- Prelude (Steps 3–4 of functions-plan.md) -------------------------------
 
     #[test]
     fn golden_prelude_chord_name() {
         // `m7 { 1 3 5 }` via the prelude: every note of the argument becomes
         // a root expanded into the minor-7 voicing.
         assert_eq!(
-            compile_prelude_to_text("m7 { 1 3 5 }"),
+            compile_to_text("m7 { 1 3 5 }"),
             "PLAY 0_2b_4_6b 2_4b_6_8b 4_6b_8_10b\n"
         );
     }
@@ -489,38 +470,51 @@ SYNC 0 1 2 3
     fn golden_prelude_scale_name() {
         // `harmonic-minor { 1 2 3 }` via the prelude: a mode push context.
         assert_eq!(
-            compile_prelude_to_text("harmonic-minor { 1 2 3 }"),
+            compile_to_text("harmonic-minor { 1 2 3 }"),
             "PUSH Mode 023578B\nPLAY 0 1 2\nPOP Mode\n"
         );
     }
 
     #[test]
-    fn golden_prelude_shadowed_built_ins_compile_identically() {
-        // The prelude's `M`/`m`/`M7` and mode names shadow the built-ins;
-        // the MIL is byte-identical to the built-in form (Step 2's Spec ≡
-        // Kind equivalence, now exercised through the CLI parse path).
+    fn golden_prelude_vocabulary_compiles_like_the_direct_forms() {
+        // The vocabulary is pure prelude sugar over the primitives: named
+        // chords and scales compile byte-identically to the direct `Chord`/
+        // `Scale` forms.
         assert_eq!(
-            compile_prelude_to_text("M7 { 1 4 5 1 }"),
-            compile_to_text("M7 { 1 4 5 1 }")
+            compile_to_text("M7 { 1 4 5 1 }"),
+            compile_to_text("Chord 1_3_5_7 { 1 4 5 1 }")
         );
-        assert_eq!(compile_prelude_to_text("M 1"), compile_to_text("M 1"));
-        assert_eq!(compile_prelude_to_text("m 2"), compile_to_text("m 2"));
+        assert_eq!(compile_to_text("M 1"), compile_to_text("Chord 1_3_5 1"));
+        assert_eq!(compile_to_text("m 2"), compile_to_text("Chord 1_3b_5 2"));
         assert_eq!(
-            compile_prelude_to_text("dorian 1"),
-            compile_to_text("dorian 1")
+            compile_to_text("dorian 1"),
+            compile_to_text("Scale 023579A 1")
         );
-        assert_eq!(compile_prelude_to_text("M 1"), "PLAY 0_2_4\n");
+        assert_eq!(compile_to_text("M 1"), "PLAY 0_2_4\n");
+    }
+
+    #[test]
+    fn golden_degree_constants() {
+        // Degrees are prelude constants: `I` ≡ `M 1`, `ii` ≡ `m 2`, `VII` ≡
+        // `M 7` (a major triad on degree 7) — no argument needed.
+        assert_eq!(compile_to_text("I"), "PLAY 0_2_4\n");
+        assert_eq!(compile_to_text("ii"), "PLAY 1_3b_5\n");
+        assert_eq!(compile_to_text("VII"), "PLAY 6_8_10\n");
+        assert_eq!(
+            compile_to_text("{ I ii }"),
+            compile_to_text("Chord 1_3_5 1 Chord 1_3b_5 2")
+        );
     }
 
     #[test]
     fn golden_prelude_special_character_names() {
         // Words with `-`, `#`, `/` resolve through the prelude like any name.
         assert_eq!(
-            compile_prelude_to_text("Dom7#9 1"),
+            compile_to_text("Dom7#9 1"),
             compile_to_text("Chord 1_3_5_7b_9# 1")
         );
         assert_eq!(
-            compile_prelude_to_text("locrian-#2 1"),
+            compile_to_text("locrian-#2 1"),
             "PUSH Mode 023568A\nPLAY 0\nPOP Mode\n"
         );
     }
@@ -818,7 +812,7 @@ SYNC 0 1 2
         // Every compiled program pops exactly what it pushed, per stack:
         // contexts and bracket tracks always emit matching POPs.
         fn assert_balanced(mul_text: &str) {
-            let mul = parse(mul_text).unwrap_or_else(|e| panic!("parse failed: {e}"));
+            let mul = parse_with_prelude(mul_text).unwrap_or_else(|e| panic!("parse failed: {e}"));
             let mut pushes = [0usize; Stack::ALL.len()];
             let mut pops = [0usize; Stack::ALL.len()];
             for statement in compile(&mul) {
@@ -851,7 +845,9 @@ SYNC 0 1 2
             // `Scale`/`Chord` heads (functions-plan.md Step 2).
             "Scale 02479 { 1 2 3 }",
             "Chord 1_3b_5_7b { 1 - 5 }",
-            "let m7 a = Chord 1_3b_5_7b a\nm7 { 1 4 5 1 }",
+            "let my7 a = Chord 1_3b_5_7b a\nmy7 { 1 4 5 1 }",
+            // Degree constants (functions-plan.md Step 4).
+            "I ii iii ii",
         ] {
             assert_balanced(text);
         }

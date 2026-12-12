@@ -21,14 +21,17 @@
 //! its own [`MulErr`] error type); positions are rendered via
 //! [`crate::position`] in [`parse`].
 //!
-//! # The prelude (Step 3 of `functions-plan.md`)
+//! # The prelude (Steps 3–4 of `functions-plan.md`)
 //!
 //! [`parse_with_prelude`] seeds the scope from the built-in prelude
 //! (`prelude.mul`, embedded with `include_str!`) before parsing user text:
-//! the full chord/scale vocabulary of `chords_and_scales.md` is available in
-//! every MUL file compiled through the CLI. Prelude names are reserved — a
-//! user file redefining one is an error. [`parse`] stays prelude-free as the
-//! pure test entry point.
+//! the full chord/scale vocabulary (`chords_and_scales.md`) plus the degree
+//! shorthands (`I`–`vii`) are `let` definitions over the `Scale`/`Chord`
+//! primitives, available in every MUL file compiled through the CLI. The
+//! base language has no built-in mode or chord tables — vocabulary words are
+//! prelude names only. Prelude names are reserved — a user file redefining
+//! one is an error. [`parse`] stays prelude-free as the pure test entry
+//! point: it knows only the primitives.
 
 use nom::{
     IResult, Parser,
@@ -38,10 +41,7 @@ use nom::{
 
 use crate::mil::Mode;
 
-use super::{
-    Chord, ChordDef, ChordKind, Context, Duration, Expr, Literal, Mul, NoteTok, Push,
-    letter_semitones, mode_by_name,
-};
+use super::{Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, letter_semitones};
 
 /// Result of a MUL parse function: the remaining input and the parsed value,
 /// or a [`MulErr`].
@@ -94,13 +94,11 @@ pub fn parse(text: &str) -> Result<Mul, String> {
     Ok(Mul::new(exprs))
 }
 
-/// The built-in prelude (Step 3 of `functions-plan.md`): `let` definitions
+/// The built-in prelude (Steps 3–4 of `functions-plan.md`): `let` definitions
 /// loaded before every user file, covering the full chord/scale vocabulary of
-/// `chords_and_scales.md`. The prelude shadows the built-in chord names
-/// (`M`/`m`/`M7`) and mode names, which compile to byte-identical MIL
-/// (functions-plan.md Step 2); the built-ins remain for the scope-less
-/// [`parse`] entry point and for the degree shorthands (`I`–`vii`), which the
-/// prelude does not cover.
+/// `chords_and_scales.md` plus the degree shorthands (`I`–`vii`, as constants
+/// over `M`/`m`). The vocabulary is pure prelude sugar over the `Scale`/`Chord`
+/// primitives — the base language (and [`parse`]) has no mode or chord tables.
 const PRELUDE: &str = include_str!("prelude.mul");
 
 /// Parse MUL text with the prelude loaded: the prelude's `let` definitions
@@ -219,7 +217,7 @@ fn substitute(body: &Expr, params: &[String], args: &[Expr]) -> Expr {
             Expr::Concurrent(exprs.iter().map(|e| substitute(e, params, args)).collect())
         }
         Expr::Chord(chord) => Expr::Chord(Chord {
-            def: chord.def.clone(),
+            spec: chord.spec.clone(),
             inner: Box::new(substitute(&chord.inner, params, args)),
         }),
         Expr::Context(ctx) => Expr::Context(Context {
@@ -397,20 +395,11 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
     match classify_word(w) {
         Some(WordKind::Note(tok)) => Ok((input, note_expr(tok))),
         Some(WordKind::ChordNotes(toks)) => Ok((input, notes_expr(toks))),
-        Some(WordKind::Degree(deg, minor)) => Ok((input, degree_expr(deg, minor))),
         Some(WordKind::Pause) => Ok((input, pause_expr())),
-        Some(WordKind::Mode(mode)) => {
-            let (input, inner) = head_arg(input, scope, params, w)?;
-            Ok((input, context_expr(vec![Push::Mode(mode)], inner)))
-        }
-        Some(WordKind::ChordName(kind)) => {
-            let (input, inner) = head_arg(input, scope, params, w)?;
-            Ok((input, chord_expr(ChordDef::Kind(kind), inner)))
-        }
         // `Scale`/`Chord` (Step 2 of functions-plan.md): the spec is a raw
         // word (not an expression), then exactly one wrapped expression.
         // `Scale` desugars to a mode-push context at parse time; `Chord`
-        // becomes a `ChordDef::Spec` chord.
+        // becomes a chord expression over the note spec.
         Some(WordKind::Scale) => {
             let (input, mode) = scale_spec(input)?;
             let (input, inner) = head_arg(input, scope, params, w)?;
@@ -419,7 +408,7 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         Some(WordKind::ChordSpec) => {
             let (input, notes) = chord_spec(input)?;
             let (input, inner) = head_arg(input, scope, params, w)?;
-            Ok((input, chord_expr(ChordDef::Spec(notes), inner)))
+            Ok((input, chord_expr(notes, inner)))
         }
         Some(WordKind::Tempo) => {
             let input = skip_ws(input);
@@ -527,9 +516,6 @@ fn word<'a>(input: &'a str) -> PResult<'a, &'a str> {
 enum WordKind {
     Note(NoteTok),
     ChordNotes(Vec<NoteTok>),
-    Degree(u16, bool),
-    Mode(Mode),
-    ChordName(ChordKind),
     /// `Scale` — the hex spec word follows (Step 2 of functions-plan.md).
     Scale,
     /// `Chord` — the `_`-joined note spec word follows.
@@ -546,31 +532,25 @@ enum WordKind {
 /// Classify a word token into a [`WordKind`], or `None` if it is not a
 /// complete expression (yet) or is malformed.
 ///
+/// The base language knows only the primitives: `Scale`/`Chord` heads,
+/// `tempo`, pitch names, notes/durations/fractions, and pause. The chord and
+/// mode vocabulary (`M`, `m7`, `dorian`, `I`, ...) is prelude sugar resolved
+/// against the scope before this runs, so it never appears here.
+///
 /// Checks are ordered so that longer keywords win over shorter, overlapping
-/// forms (e.g. the mode `dorian` before a pitch name starting with `d`).
+/// forms (`Scale`/`Chord` before a pitch name starting with `C`).
 fn classify_word(w: &str) -> Option<WordKind> {
-    // Mode names (case-insensitive).
-    if let Some(mode) = mode_by_name(w) {
-        return Some(WordKind::Mode(mode));
-    }
     // The `tempo` keyword (case-insensitive); its number is read next.
     if w.eq_ignore_ascii_case("tempo") {
         return Some(WordKind::Tempo);
     }
-    // Chord names (case-sensitive: `M`, `m`, and `M7` are distinct).
+    // `Scale`/`Chord` (case-sensitive, Step 2 of functions-plan.md); their
+    // spec word is read next, as a raw word. Checked before pitch names so a
+    // `C`-initial word is not mistaken for a pitch.
     match w {
-        "M7" => return Some(WordKind::ChordName(ChordKind::Major7)),
-        "M" => return Some(WordKind::ChordName(ChordKind::Major)),
-        "m" => return Some(WordKind::ChordName(ChordKind::Minor)),
-        // `Scale`/`Chord` (case-sensitive, Step 2 of functions-plan.md);
-        // their spec word is read next, as a raw word.
         "Scale" => return Some(WordKind::Scale),
         "Chord" => return Some(WordKind::ChordSpec),
         _ => {}
-    }
-    // Degrees (I–VII major, i–vii minor).
-    if let Some((deg, minor)) = parse_degree(w) {
-        return Some(WordKind::Degree(deg, minor));
     }
     let first = w.chars().next()?;
     // Pitch names (start with a pitch letter, e.g. `C4`, `A#4`, `G`).
@@ -639,29 +619,6 @@ fn parse_pitch_name(w: &str) -> Option<(u8, Option<u8>)> {
         Some(octave_str.parse().ok()?)
     };
     Some((tonic, octave))
-}
-
-/// Parse a Roman-numeral degree: uppercase = major, lowercase = minor.
-fn parse_degree(w: &str) -> Option<(u16, bool)> {
-    let first = w.chars().next()?;
-    let minor = if first.is_ascii_lowercase() {
-        true
-    } else if first.is_ascii_uppercase() {
-        false
-    } else {
-        return None;
-    };
-    let upper = w.to_ascii_uppercase();
-    match upper.as_str() {
-        "I" => Some((1, minor)),
-        "II" => Some((2, minor)),
-        "III" => Some((3, minor)),
-        "IV" => Some((4, minor)),
-        "V" => Some((5, minor)),
-        "VI" => Some((6, minor)),
-        "VII" => Some((7, minor)),
-        _ => None,
-    }
 }
 
 /// Parse a single note: leading digits (degree) followed by `#`/`b` accidentals.
@@ -744,24 +701,9 @@ fn notes_expr(toks: Vec<NoteTok>) -> Expr {
     Expr::Literal(Literal::Notes(toks))
 }
 
-fn degree_expr(deg: u16, minor: bool) -> Expr {
-    let kind = if minor {
-        ChordKind::Minor
-    } else {
-        ChordKind::Major
-    };
+fn chord_expr(spec: Vec<NoteTok>, inner: Expr) -> Expr {
     Expr::Chord(Chord {
-        def: ChordDef::Kind(kind),
-        inner: Box::new(note_expr(NoteTok {
-            degree: deg,
-            accidental: 0,
-        })),
-    })
-}
-
-fn chord_expr(def: ChordDef, inner: Expr) -> Expr {
-    Expr::Chord(Chord {
-        def,
+        spec,
         inner: Box::new(inner),
     })
 }
@@ -780,9 +722,8 @@ fn pause_expr() -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mul::{
-        Chord, ChordDef, ChordKind, Context, Duration, Expr, Literal, NoteTok, Push, mode_by_name,
-    };
+    use crate::mil::Mode;
+    use crate::mul::{Chord, Context, Duration, Expr, Literal, NoteTok, Push};
 
     #[test]
     fn parses_a_single_note() {
@@ -863,26 +804,16 @@ mod tests {
 
     #[test]
     fn parses_a_major_degree_as_a_chord() {
-        let mul = parse("I").unwrap();
-        assert_eq!(
-            mul.exprs(),
-            &[Expr::Chord(Chord {
-                def: ChordDef::Kind(ChordKind::Major),
-                inner: Box::new(note(1, 0)),
-            })]
-        );
+        // `I` is a prelude constant over `M 1`: a major triad on degree 1.
+        let mul = parse_with_prelude("I").unwrap();
+        assert_eq!(mul.exprs(), &[chord(major_spec(), note(1, 0))]);
     }
 
     #[test]
     fn parses_a_minor_degree_as_a_chord() {
-        let mul = parse("ii").unwrap();
-        assert_eq!(
-            mul.exprs(),
-            &[Expr::Chord(Chord {
-                def: ChordDef::Kind(ChordKind::Minor),
-                inner: Box::new(note(2, 0)),
-            })]
-        );
+        // `ii` is a prelude constant over `m 2`: a minor triad on degree 2.
+        let mul = parse_with_prelude("ii").unwrap();
+        assert_eq!(mul.exprs(), &[chord(minor_spec(), note(2, 0))]);
     }
 
     #[test]
@@ -918,30 +849,26 @@ mod tests {
 
     #[test]
     fn parses_a_chord_name_wrapping_a_sequence() {
-        // M7 { 1 4 5 1 }
-        let mul = parse("M7 { 1 4 5 1 }").unwrap();
+        // M7 { 1 4 5 1 } — `M7` is a prelude definition over `Chord 1_3_5_7`.
+        let mul = parse_with_prelude("M7 { 1 4 5 1 }").unwrap();
         assert_eq!(
             mul.exprs(),
-            &[Expr::Chord(Chord {
-                def: ChordDef::Kind(ChordKind::Major7),
-                inner: Box::new(Expr::Sequence(vec![
-                    note(1, 0),
-                    note(4, 0),
-                    note(5, 0),
-                    note(1, 0),
-                ])),
-            })]
+            &[chord(
+                maj7_spec(),
+                Expr::Sequence(vec![note(1, 0), note(4, 0), note(5, 0), note(1, 0)]),
+            )]
         );
     }
 
     #[test]
     fn parses_a_mode_wrapping_a_sequence() {
-        // dorian { 1 3 5 }
-        let mul = parse("dorian { 1 3 5 }").unwrap();
+        // dorian { 1 3 5 } — `dorian` is a prelude definition over
+        // `Scale 023579A`, desugaring to a mode-push context.
+        let mul = parse_with_prelude("dorian { 1 3 5 }").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+                pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])),
             })]
         );
@@ -950,11 +877,11 @@ mod tests {
     #[test]
     fn parses_a_mode_wrapping_a_single_note() {
         // major 1
-        let mul = parse("major 1").unwrap();
+        let mul = parse_with_prelude("major 1").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Mode(mode_by_name("major").unwrap())],
+                pushes: vec![Push::Mode(Mode::from_hex("024579B").unwrap())],
                 inner: Box::new(note(1, 0)),
             })]
         );
@@ -1048,7 +975,7 @@ dorian F5 tempo 60 1/4 {
   1 1 1 3 2 2 2 4 3 3 2 2 1/2 1
 }
 ";
-        let mul = parse(text).unwrap();
+        let mul = parse_with_prelude(text).unwrap();
         // Inside the braces the trailing `1/2 1` is a duration context eating
         // the final note; the outer heads nest right-associatively.
         let inner = Expr::Sequence(vec![
@@ -1070,7 +997,7 @@ dorian F5 tempo 60 1/4 {
             }),
         ]);
         let expected = Expr::Context(Context {
-            pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+            pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
             inner: Box::new(Expr::Context(Context {
                 pushes: vec![Push::Tonic(5), Push::Octave(5)],
                 inner: Box::new(Expr::Context(Context {
@@ -1092,12 +1019,12 @@ G major {
   1 3 5
 }
 ";
-        let mul = parse(text).unwrap();
+        let mul = parse_with_prelude(text).unwrap();
         // `G` (tonic, no octave) wraps `major { 1 3 5 }`.
         let expected = Expr::Context(Context {
             pushes: vec![Push::Tonic(7)],
             inner: Box::new(Expr::Context(Context {
-                pushes: vec![Push::Mode(mode_by_name("major").unwrap())],
+                pushes: vec![Push::Mode(Mode::from_hex("024579B").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])),
             })),
         });
@@ -1112,7 +1039,8 @@ G major {
   C3 1/2 { I   ii  iii ii  iii ii  I   ii  }
 ]
 ";
-        let mul = parse(text).unwrap();
+        // `I`/`ii` are prelude constants (major/minor triads on the degree).
+        let mul = parse_with_prelude(text).unwrap();
         let seq1 = Expr::Sequence(vec![
             note(1, 0),
             note(1, 0),
@@ -1185,8 +1113,10 @@ G major {
 
     #[test]
     fn rejects_a_head_with_no_argument() {
-        assert!(parse("dorian").is_err());
-        assert!(parse("M7").is_err());
+        // Built-in heads; prelude names error the same way (see
+        // `prelude_heads_need_an_argument`).
+        assert!(parse("Scale 02479").is_err());
+        assert!(parse("Chord 1_3").is_err());
         assert!(parse("1/4").is_err());
         assert!(parse("F5").is_err());
         assert!(parse("tempo 60").is_err());
@@ -1239,14 +1169,8 @@ G major {
 
     #[test]
     fn let_function_applies_its_argument() {
-        let mul = parse("let f a = M7 a\nf 1").unwrap();
-        assert_eq!(
-            mul.exprs(),
-            &[Expr::Chord(Chord {
-                def: ChordDef::Kind(ChordKind::Major7),
-                inner: Box::new(note(1, 0)),
-            })]
-        );
+        let mul = parse_with_prelude("let f a = M7 a\nf 1").unwrap();
+        assert_eq!(mul.exprs(), &[chord(maj7_spec(), note(1, 0))]);
     }
 
     #[test]
@@ -1261,16 +1185,13 @@ G major {
     #[test]
     fn let_parameter_inside_nested_heads() {
         // `let f a = dorian M7 a` + `f 1`: the parameter lands inside two
-        // nested built-in heads.
-        let mul = parse("let f a = dorian M7 a\nf 1").unwrap();
+        // nested prelude definitions (a mode context around a chord).
+        let mul = parse_with_prelude("let f a = dorian M7 a\nf 1").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
-                inner: Box::new(Expr::Chord(Chord {
-                    def: ChordDef::Kind(ChordKind::Major7),
-                    inner: Box::new(note(1, 0)),
-                })),
+                pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
+                inner: Box::new(chord(maj7_spec(), note(1, 0))),
             })]
         );
     }
@@ -1278,43 +1199,31 @@ G major {
     #[test]
     fn let_head_shaped_bodies() {
         // `let f a = dorian a` + `f { 1 3 }`.
-        let mul = parse("let f a = dorian a\nf { 1 3 }").unwrap();
+        let mul = parse_with_prelude("let f a = dorian a\nf { 1 3 }").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+                pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0)])),
             })]
         );
         // `let f a = M7 a` + `f 1`.
-        let mul = parse("let f a = M7 a\nf 1").unwrap();
-        assert_eq!(
-            mul.exprs(),
-            &[Expr::Chord(Chord {
-                def: ChordDef::Kind(ChordKind::Major7),
-                inner: Box::new(note(1, 0)),
-            })]
-        );
+        let mul = parse_with_prelude("let f a = M7 a\nf 1").unwrap();
+        assert_eq!(mul.exprs(), &[chord(maj7_spec(), note(1, 0))]);
     }
 
     #[test]
     fn eta_expansion_aliases_a_function() {
         // `let g a = f a` is the alias form (`let g = f` errors below).
-        let mul = parse("let f a = M a\nlet g a = f a\ng 2").unwrap();
-        assert_eq!(
-            mul.exprs(),
-            &[Expr::Chord(Chord {
-                def: ChordDef::Kind(ChordKind::Major),
-                inner: Box::new(note(2, 0)),
-            })]
-        );
+        let mul = parse_with_prelude("let f a = M a\nlet g a = f a\ng 2").unwrap();
+        assert_eq!(mul.exprs(), &[chord(major_spec(), note(2, 0))]);
     }
 
     #[test]
     fn let_higher_order_alias_errors() {
         // No higher-order functions: `f` wants an argument, so `let g = f`
         // fails to parse. Alias via eta-expansion instead.
-        assert!(parse("let f a = M a\nlet g = f\n").is_err());
+        assert!(parse_with_prelude("let f a = M a\nlet g = f\n").is_err());
     }
 
     #[test]
@@ -1336,11 +1245,11 @@ G major {
     fn let_inner_application_resolves_eagerly() {
         // `let g a = { f a }` with `f` arity 1 stores `f`'s body with
         // `Ref(a)` spliced in; `g { 3 }` substitutes `{ 3 }` through it.
-        let mul = parse("let f b = dorian b\nlet g a = { f a }\ng { 3 }").unwrap();
+        let mul = parse_with_prelude("let f b = dorian b\nlet g a = { f a }\ng { 3 }").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Sequence(vec![Expr::Context(Context {
-                pushes: vec![Push::Mode(mode_by_name("dorian").unwrap())],
+                pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(3, 0)])),
             })])]
         );
@@ -1384,12 +1293,13 @@ G major {
     #[test]
     fn rejects_recursive_let() {
         // Define-before-use: an unclassifiable name inside its own body is
-        // an unknown word. (`xy` is not a pitch letter, chord, mode, ...)
+        // an unknown word. (`xy` is not a pitch letter, ... ; chord/mode
+        // vocabulary lives in the prelude, which `parse` does not load.)
         assert!(parse("let xy a = { xy a }").is_err());
-        // Note: single letters that are pitch names (`f`, `g`, `c`, ...) or
-        // chord names (`m`, `M`) classify as built-ins instead, so they do
-        // not error as recursion — `let f a = { f a }` parses with `f` as
-        // the pitch F (tonic 5) inside the body.
+        // Note: single letters that are pitch names (`f`, `g`, `c`, ...)
+        // classify as built-ins instead, so they do not error as recursion —
+        // `let f a = { f a }` parses with `f` as the pitch F (tonic 5) inside
+        // the body.
         let mul = parse("let f a = { f a }").unwrap();
         assert!(mul.exprs().is_empty());
         let err = parse("let xy a = { xy a }").unwrap_err();
@@ -1443,11 +1353,11 @@ G major {
     #[test]
     fn prelude_defines_the_full_chord_and_scale_vocabulary() {
         // Every row of chords_and_scales.md is a prelude binding (54 chords
-        // + 31 scales), each a one-argument function taking `a`.
+        // + 31 scales), each a one-argument function taking `a`, plus the 14
+        // degree constants (`I`–`VII`, `i`–`vii`).
         let mut scope = Scope::default();
         parse_inner(PRELUDE, &mut scope).expect("prelude must parse");
-        let names = [
-            // Chords.
+        let chords = [
             "M",
             "m",
             "aug",
@@ -1502,7 +1412,8 @@ G major {
             "add4",
             "madd9",
             "madd11",
-            // Scales.
+        ];
+        let scales = [
             "major",
             "chromatic",
             "harmonic-major",
@@ -1535,24 +1446,49 @@ G major {
             "double-harmonic",
             "hungarian-minor",
         ];
+        let degrees = [
+            "I", "II", "III", "IV", "V", "VI", "VII", "i", "ii", "iii", "iv", "v", "vi", "vii",
+        ];
         assert_eq!(
             scope.bindings.len(),
-            names.len(),
-            "prelude should define exactly the table vocabulary"
+            chords.len() + scales.len() + degrees.len(),
+            "prelude should define exactly the table vocabulary plus degrees"
         );
-        for name in names {
+        // Chords and scales: one-argument functions (`a` supplies the root);
+        // chord bodies are chord expressions, scale bodies mode contexts.
+        for name in chords.iter().chain(&scales) {
             let binding = scope
                 .lookup(name)
                 .unwrap_or_else(|| panic!("prelude is missing `{name}`"));
             assert_eq!(binding.params, ["a"], "`{name}` should take one parameter");
+            let is_chord = matches!(binding.body, Expr::Chord(_));
+            let is_scale = matches!(binding.body, Expr::Context(_));
+            assert!(
+                is_chord != is_scale,
+                "`{name}` body should be a chord or a mode context"
+            );
+            assert_eq!(is_chord, chords.contains(name), "`{name}` kind");
+        }
+        // Degrees: constants (no parameters) wrapping a chord.
+        for name in &degrees {
+            let binding = scope
+                .lookup(name)
+                .unwrap_or_else(|| panic!("prelude is missing `{name}`"));
+            assert!(binding.params.is_empty(), "`{name}` should be a constant");
+            assert!(
+                matches!(binding.body, Expr::Chord(_)),
+                "`{name}` should wrap a chord"
+            );
         }
     }
 
     #[test]
-    fn every_prelude_name_applies_to_an_argument() {
-        // Smoke test: each binding resolves at expression position and
-        // accepts its argument (exercises the awkward word forms — `M6/9`,
-        // `Dom7#9`, `locrian-#2`, … — through the real resolver).
+    fn every_prelude_name_resolves_at_expression_position() {
+        // Smoke test: each binding resolves at expression position (exercises
+        // the awkward word forms — `M6/9`, `Dom7#9`, `locrian-#2`, … —
+        // through the real resolver). Functions take the trailing `1` as
+        // their argument; degree constants don't consume, so `1` is an
+        // ordinary sibling — both must parse.
         let mut scope = Scope::default();
         parse_inner(PRELUDE, &mut scope).expect("prelude must parse");
         for binding in &scope.bindings {
@@ -1576,21 +1512,46 @@ G major {
                 .exprs(),
             parse("Scale 023578B { 1 2 3 }").unwrap().exprs()
         );
+        // Degree constants are the chord definitions applied to their degree:
+        // `I` ≡ `Chord 1_3_5 1`, `ii` ≡ `Chord 1_3b_5 2`.
+        assert_eq!(
+            parse_with_prelude("I").unwrap().exprs(),
+            parse("Chord 1_3_5 1").unwrap().exprs()
+        );
+        assert_eq!(
+            parse_with_prelude("ii").unwrap().exprs(),
+            parse("Chord 1_3b_5 2").unwrap().exprs()
+        );
     }
 
     #[test]
-    fn prelude_shadows_built_in_chords_and_modes() {
-        // Mode names resolve to the prelude's `Scale` bindings with the same
-        // resolved value as the built-in `MODES` table.
+    fn prelude_degree_constants_do_not_eat_following_expressions() {
+        // `I` is a constant (arity 0): it clones its body in place and never
+        // consumes a following expression — `3` is an ordinary sibling.
+        let mul = parse_with_prelude("I 3").unwrap();
+        assert_eq!(mul.exprs(), &[chord(major_spec(), note(1, 0)), note(3, 0)]);
+        // Degrees compose in sequences, as in `{ I ii iii }`.
+        let mul = parse_with_prelude("{ I ii }").unwrap();
+        assert_eq!(mul.exprs(), &[Expr::Sequence(vec![major(1), minor(2)])]);
+    }
+
+    #[test]
+    fn vocabulary_is_prelude_only() {
+        // The base language has no mode or chord tables: vocabulary words
+        // resolve through the prelude scope, and are unknown words without
+        // it. Pitch names remain built-in.
+        assert!(parse("dorian 1").is_err());
+        assert!(parse("M7 1").is_err());
+        assert!(parse("I").is_err());
+        assert!(parse_with_prelude("dorian 1").is_ok());
+        assert!(parse_with_prelude("M7 1").is_ok());
+        assert!(parse_with_prelude("I").is_ok());
+        assert!(parse("F5 1").is_ok());
+        // `dorian` desugars to the same AST as its `Scale` definition.
         assert_eq!(
-            parse_with_prelude("dorian 1").unwrap().exprs(),
-            parse("dorian 1").unwrap().exprs()
+            parse_with_prelude("dorian { 1 3 5 }").unwrap().exprs(),
+            parse("Scale 023579A { 1 3 5 }").unwrap().exprs()
         );
-        // Chord names resolve to `ChordDef::Spec` bindings instead of the
-        // built-in kinds (MIL equivalence is pinned in mul_mil.rs).
-        let mul = parse_with_prelude("M7 1").unwrap();
-        assert!(matches!(mul.exprs()[0], Expr::Chord(_)));
-        assert_ne!(mul.exprs(), parse("M7 1").unwrap().exprs());
     }
 
     #[test]
@@ -1632,13 +1593,17 @@ G major {
 
     #[test]
     fn parses_a_scale_head_as_a_mode_context() {
-        // `Scale` desugars at parse time to the same AST as the named mode.
+        // `Scale` desugars at parse time to the same AST as the prelude's
+        // named mode.
         let spec = parse("Scale 023579A { 1 3 5 }").unwrap();
-        let named = parse("dorian { 1 3 5 }").unwrap();
+        let named = parse_with_prelude("dorian { 1 3 5 }").unwrap();
         assert_eq!(spec.exprs(), named.exprs());
         // Hex digits are case-insensitive.
         let lower = parse("Scale 023579a 1").unwrap();
-        assert_eq!(lower.exprs(), parse("dorian 1").unwrap().exprs());
+        assert_eq!(
+            lower.exprs(),
+            parse_with_prelude("dorian 1").unwrap().exprs()
+        );
     }
 
     #[test]
@@ -1647,23 +1612,7 @@ G major {
         let mul = parse("Chord 1_3b_5 1").unwrap();
         assert_eq!(
             mul.exprs(),
-            &[Expr::Chord(Chord {
-                def: ChordDef::Spec(vec![
-                    NoteTok {
-                        degree: 1,
-                        accidental: 0
-                    },
-                    NoteTok {
-                        degree: 3,
-                        accidental: -1
-                    },
-                    NoteTok {
-                        degree: 5,
-                        accidental: 0
-                    },
-                ]),
-                inner: Box::new(note(1, 0)),
-            })]
+            &[chord(vec![n(1, 0), n(3, -1), n(5, 0)], note(1, 0))]
         );
     }
 
@@ -1694,46 +1643,49 @@ G major {
 
     #[test]
     fn let_bodies_can_use_chord_and_scale_heads() {
-        // `let m7 a = Chord 1_3b_5_7b a` + `m7 1` (the Step 3 prelude shape).
+        // `let m7 a = Chord 1_3b_5_7b a` + `m7 1` (the prelude's own shape).
         let mul = parse("let m7 a = Chord 1_3b_5_7b a\nm7 1").unwrap();
         assert_eq!(
             mul.exprs(),
-            &[Expr::Chord(Chord {
-                def: ChordDef::Spec(vec![
-                    NoteTok {
-                        degree: 1,
-                        accidental: 0
-                    },
-                    NoteTok {
-                        degree: 3,
-                        accidental: -1
-                    },
-                    NoteTok {
-                        degree: 5,
-                        accidental: 0
-                    },
-                    NoteTok {
-                        degree: 7,
-                        accidental: -1
-                    },
-                ]),
-                inner: Box::new(note(1, 0)),
-            })]
+            &[chord(
+                vec![n(1, 0), n(3, -1), n(5, 0), n(7, -1)],
+                note(1, 0)
+            )]
         );
     }
 
     fn major(deg: u16) -> Expr {
-        Expr::Chord(Chord {
-            def: ChordDef::Kind(ChordKind::Major),
-            inner: Box::new(note(deg, 0)),
-        })
+        chord(major_spec(), note(deg, 0))
     }
 
     fn minor(deg: u16) -> Expr {
+        chord(minor_spec(), note(deg, 0))
+    }
+
+    /// A major triad spec (`1_3_5`), the shape of the prelude's `M`/`I`.
+    fn major_spec() -> Vec<NoteTok> {
+        vec![n(1, 0), n(3, 0), n(5, 0)]
+    }
+
+    /// A minor triad spec (`1_3b_5`), the shape of the prelude's `m`/`i`.
+    fn minor_spec() -> Vec<NoteTok> {
+        vec![n(1, 0), n(3, -1), n(5, 0)]
+    }
+
+    /// A major seventh spec (`1_3_5_7`), the shape of the prelude's `M7`.
+    fn maj7_spec() -> Vec<NoteTok> {
+        vec![n(1, 0), n(3, 0), n(5, 0), n(7, 0)]
+    }
+
+    fn chord(spec: Vec<NoteTok>, inner: Expr) -> Expr {
         Expr::Chord(Chord {
-            def: ChordDef::Kind(ChordKind::Minor),
-            inner: Box::new(note(deg, 0)),
+            spec,
+            inner: Box::new(inner),
         })
+    }
+
+    fn n(degree: u16, accidental: i8) -> NoteTok {
+        NoteTok { degree, accidental }
     }
 
     fn note(degree: u16, accidental: i8) -> Expr {
