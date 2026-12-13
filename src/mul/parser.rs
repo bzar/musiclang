@@ -418,6 +418,32 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, chord_expr(notes, inner)))
         }
+        // `inv N a` (roadmap.md): the count word is a raw signed integer
+        // (not an expression), then exactly one wrapped expression. Compiles
+        // like any context: push Inversion N around `a`, pop after.
+        Some(WordKind::Inv) => {
+            let count_start = skip_ws(input);
+            let (input, num) = match word(count_start) {
+                Ok(ok) => ok,
+                Err(_) => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        count_start,
+                        "`inv` expects a whole number",
+                    )));
+                }
+            };
+            let inversion = match parse_inversion_count(num) {
+                Some(count) => count,
+                None => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        count_start,
+                        format!("`inv` expects a whole number (got `{num}`)"),
+                    )));
+                }
+            };
+            let (input, inner) = head_arg(input, scope, params, w)?;
+            Ok((input, context_expr(vec![Push::Inversion(inversion)], inner)))
+        }
         // Repetition (`Nx a`, roadmap.md): desugars at parse time to a
         // sequence of N copies of the wrapped expression — `3x { 1 2 }` is
         // `{ { 1 2 } { 1 2 } { 1 2 } }`. `0x` wraps nothing.
@@ -539,6 +565,9 @@ enum WordKind {
     Scale,
     /// `Chord` — the `_`-joined note spec word follows.
     ChordSpec,
+    /// `inv` — a signed inversion count word follows (`inv N a`, roadmap.md):
+    /// N is pushed to the Inversion stack around `a`.
+    Inv,
     /// `Nx` — a repetition count (`3x`, `12x`): the following expression is
     /// repeated N times (roadmap.md).
     Repeat(u16),
@@ -567,12 +596,13 @@ fn classify_word(w: &str) -> Option<WordKind> {
     if w.eq_ignore_ascii_case("tempo") {
         return Some(WordKind::Tempo);
     }
-    // `Scale`/`Chord` (case-sensitive, Step 2 of functions-plan.md); their
-    // spec word is read next, as a raw word. Checked before pitch names so a
-    // `C`-initial word is not mistaken for a pitch.
+    // `Scale`/`Chord`/`inv` (case-sensitive, Step 2 of functions-plan.md and
+    // roadmap.md); their spec/count word is read next, as a raw word. Checked
+    // before pitch names so a `C`-initial word is not mistaken for a pitch.
     match w {
         "Scale" => return Some(WordKind::Scale),
         "Chord" => return Some(WordKind::ChordSpec),
+        "inv" => return Some(WordKind::Inv),
         _ => {}
     }
     let first = w.chars().next()?;
@@ -658,6 +688,22 @@ fn parse_repeat_count(w: &str) -> Option<u16> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Parse an inversion count word: an optional `-` (a negative inversion moves
+/// the highest chord tone down; roadmap.md) followed by one or more ASCII
+/// digits, in `i16` range. `0` is a valid count (the identity inversion).
+fn parse_inversion_count(w: &str) -> Option<i16> {
+    let (negative, digits) = match w.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, w),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let magnitude: i32 = digits.parse().ok()?;
+    let signed = if negative { -magnitude } else { magnitude };
+    i16::try_from(signed).ok()
 }
 
 /// Parse a pitch name: a pitch letter, optional `#`/`b` accidentals, and an
@@ -1879,6 +1925,130 @@ G major {
         assert!(parse("3xx 1").is_err()); // only one `x`
         assert!(parse("3X 1").is_err()); // lowercase `x` only
         assert!(parse("3x4 1").is_err()); // digits only before the `x`
+    }
+
+    // -- Chord inversions (`inv N a`, roadmap.md) -----------------------------
+
+    #[test]
+    fn parses_an_inv_head_as_an_inversion_context() {
+        // `inv 1 1` is a context pushing Inversion 1 around the note.
+        let mul = parse("inv 1 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Inversion(1)],
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_negative_and_zero_inv_counts() {
+        // Negative counts (moving the highest tone down) and 0 (the
+        // identity) are valid; the count is a raw signed word, not a note.
+        let mul = parse("inv -2 1_3_5").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Inversion(-2)],
+                inner: Box::new(Expr::Literal(Literal::Notes(vec![
+                    n(1, 0),
+                    n(3, 0),
+                    n(5, 0)
+                ]))),
+            })]
+        );
+        let mul = parse("inv 0 1").unwrap();
+        assert!(matches!(mul.exprs()[0], Expr::Context(_)));
+        // The count itself can be multi-digit.
+        let mul = parse("inv 12 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Context(c) => assert_eq!(c.pushes, vec![Push::Inversion(12)]),
+            other => panic!("expected a context, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inv_wraps_one_expression_like_any_head() {
+        // `inv` eats exactly one following expression; a head nests inside
+        // it, and an inversion inside a head compiles inside it.
+        let mul = parse("1/4 inv 2 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Context(c) => {
+                assert_eq!(c.pushes, vec![Push::Duration(Duration::new(1, 4))]);
+                match &*c.inner {
+                    Expr::Context(inner) => {
+                        assert_eq!(inner.pushes, vec![Push::Inversion(2)]);
+                        assert_eq!(*inner.inner, note(1, 0));
+                    }
+                    other => panic!("expected an inversion context, got {other:?}"),
+                }
+            }
+            other => panic!("expected a context, got {other:?}"),
+        }
+        // And a repetition inside an inversion wraps the whole inversion.
+        let mul = parse("2x inv 1 3").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![
+                Expr::Context(Context {
+                    pushes: vec![Push::Inversion(1)],
+                    inner: Box::new(note(3, 0)),
+                }),
+                Expr::Context(Context {
+                    pushes: vec![Push::Inversion(1)],
+                    inner: Box::new(note(3, 0)),
+                }),
+            ])]
+        );
+    }
+
+    #[test]
+    fn inv_composes_with_the_prelude_chord_heads() {
+        // The roadmap's `M inv 1 1`: the prelude's `M` wraps the inversion,
+        // which wraps the note.
+        let mul = parse_with_prelude("M inv 1 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Chord(c) => {
+                assert_eq!(c.spec, vec![n(1, 0), n(3, 0), n(5, 0)]);
+                match &*c.inner {
+                    Expr::Context(inner) => {
+                        assert_eq!(inner.pushes, vec![Push::Inversion(1)]);
+                        assert_eq!(*inner.inner, note(1, 0));
+                    }
+                    other => panic!("expected an inversion context, got {other:?}"),
+                }
+            }
+            other => panic!("expected a chord, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_inv() {
+        // The count is required and must be a whole number ...
+        let err = parse("inv").unwrap_err();
+        assert!(err.contains("`inv` expects a whole number"), "{err}");
+        let err = parse("inv 1").unwrap_err();
+        assert!(err.contains("`inv` expects an expression"), "{err}");
+        let err = parse("inv abc 1").unwrap_err();
+        assert!(err.contains("expects a whole number"), "{err}");
+        assert!(parse("inv 3x 1").is_err()); // a repetition word is no count
+        assert!(parse("inv 1/4 1").is_err()); // ... nor a duration fraction
+        assert!(parse("inv 32768 1").is_err()); // i16 range
+        // The keyword is case-sensitive, like `Scale`/`Chord`.
+        assert!(parse("INV 1 1").is_err());
+        assert!(parse("Inv 1 1").is_err());
+        // `i` and `ii` are prelude degrees, not the inversion keyword.
+        assert!(parse("i 1").is_err()); // unknown without the prelude
+        assert!(parse_with_prelude("i 1").is_ok());
+    }
+
+    #[test]
+    fn inv_is_shadowable_by_a_let() {
+        // Scope resolution runs before built-ins: a user `let inv` shadows
+        // the keyword (the same way any built-in word can be shadowed).
+        let mul = parse("let inv a = { a 2 }\ninv 1").unwrap();
+        assert_eq!(mul.exprs(), &[Expr::Sequence(vec![note(1, 0), note(2, 0)])]);
     }
 
     fn major(deg: i16) -> Expr {

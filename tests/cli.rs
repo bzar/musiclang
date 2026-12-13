@@ -264,6 +264,44 @@ fn scales_spanning_octaves_are_rejected() {
     );
 }
 
+// -- Chord inversions (roadmap.md) ----------------------------------------------
+
+#[test]
+fn inversions_compile_end_to_end() {
+    // `M inv 1 1` brackets the note with the Inversion stack (the roadmap's
+    // example), for any count including negative ones.
+    let mil = run(&["--to-mil"], b"M inv 1 1\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Chord 0_2_4
+PUSH Inversion 1
+PLAY 0
+POP Inversion
+POP Chord
+"
+    );
+    let mil = run(&["--to-mil"], b"inv -2 { 1 3 5 }\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Inversion -2
+PLAY 0 2 4
+POP Inversion
+"
+    );
+    // And they survive the MIDI path: every roadmap count, positive and
+    // negative, renders through `M`.
+    let midi = run(
+        &["-o", "-"],
+        b"{ M inv 3 1 M inv 2 1 M inv 1 1 M inv -1 1 M inv -2 1 }\n",
+    );
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+}
+
 // -- stdin / stdout paths ----------------------------------------------------
 
 #[test]

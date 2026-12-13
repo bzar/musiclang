@@ -6,12 +6,13 @@
 pub mod emit;
 pub mod parser;
 
-/// The eight MIL value stacks. Each has a default bottom value that is never
+/// The nine MIL value stacks. Each has a default bottom value that is never
 /// popped (see SPEC.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stack {
     Scale,
     Chord,
+    Inversion,
     Tonic,
     Octave,
     Duration,
@@ -22,9 +23,10 @@ pub enum Stack {
 
 impl Stack {
     /// All stacks in declaration order; supports `Stack as usize` indexing.
-    pub const ALL: [Stack; 8] = [
+    pub const ALL: [Stack; 9] = [
         Stack::Scale,
         Stack::Chord,
+        Stack::Inversion,
         Stack::Tonic,
         Stack::Octave,
         Stack::Duration,
@@ -38,6 +40,7 @@ impl Stack {
         match self {
             Stack::Scale => "Scale",
             Stack::Chord => "Chord",
+            Stack::Inversion => "Inversion",
             Stack::Tonic => "Tonic",
             Stack::Octave => "Octave",
             Stack::Duration => "Duration",
@@ -55,6 +58,7 @@ impl Stack {
                 degree: 0,
                 accidental: 0,
             }]),
+            Stack::Inversion => Value::Inversion(0),
             Stack::Tonic => Value::Tonic(0),
             Stack::Octave => Value::Octave(4),
             Stack::Duration => Value::Duration(64),
@@ -171,6 +175,11 @@ pub enum Value {
     /// played note is expanded into these tones when rendered. The default
     /// is the root alone (`0`): expansion is the identity.
     Chord(Vec<Note>),
+    /// Chord inversion count (signed decimal in MIL text): when rendering,
+    /// the lowest chord tone moves an octave up this many times (negative
+    /// counts move the highest tone an octave down). The default 0 leaves
+    /// the chord as pushed.
+    Inversion(i16),
     /// Tonic in semitones (hexadecimal in MIL text).
     Tonic(u8),
     /// Octave number (decimal in MIL text; 4 = middle octave).
@@ -197,6 +206,13 @@ impl Value {
     pub fn as_chord(&self) -> Option<&[Note]> {
         match self {
             Value::Chord(notes) => Some(notes),
+            _ => None,
+        }
+    }
+
+    pub fn as_inversion(&self) -> Option<i16> {
+        match self {
+            Value::Inversion(inversion) => Some(*inversion),
             _ => None,
         }
     }
@@ -328,6 +344,7 @@ mod tests {
                 accidental: 0
             }])
         );
+        assert_eq!(Stack::Inversion.default_value(), Value::Inversion(0));
         assert_eq!(Stack::Tonic.default_value(), Value::Tonic(0));
         assert_eq!(Stack::Octave.default_value(), Value::Octave(4));
         assert_eq!(Stack::Duration.default_value(), Value::Duration(64));
@@ -341,6 +358,7 @@ mod tests {
         let names = [
             Stack::Scale,
             Stack::Chord,
+            Stack::Inversion,
             Stack::Tonic,
             Stack::Octave,
             Stack::Duration,
@@ -354,6 +372,7 @@ mod tests {
             [
                 "Scale",
                 "Chord",
+                "Inversion",
                 "Tonic",
                 "Octave",
                 "Duration",

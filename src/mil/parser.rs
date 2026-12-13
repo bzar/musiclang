@@ -7,7 +7,7 @@
 //! statement  := "PUSH" ws stack value | "POP" ws stack
 //!             | "PLAY" ws play_event+ | "SYNC" ws track+
 //! value      := Scale: hexdigits | Tonic: hexnumber | Chord: note ("_" note)*
-//!             | other stacks: decimal
+//!             | Inversion: ["-"] decimal | other stacks: decimal
 //! play_event := pause | note ("_" note)*
 //! pause      := "-" not followed by a digit
 //! note       := ["-"] decimal ("#" | "b")*
@@ -118,6 +118,7 @@ fn stack_name(input: &str) -> IResult<&str, Stack> {
     alt((
         value(Stack::Scale, tag("Scale")),
         value(Stack::Chord, tag("Chord")),
+        value(Stack::Inversion, tag("Inversion")),
         value(Stack::Tonic, tag("Tonic")),
         value(Stack::Octave, tag("Octave")),
         value(Stack::Duration, tag("Duration")),
@@ -129,14 +130,15 @@ fn stack_name(input: &str) -> IResult<&str, Stack> {
 }
 
 /// Value parser for a given stack. Scale and Tonic are hexadecimal in MIL
-/// text; Chord takes a `_`-joined note list; the other stacks take decimal
-/// values.
+/// text; Chord takes a `_`-joined note list; Inversion takes a signed decimal
+/// count; the other stacks take decimal values.
 fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
     move |input: &str| match stack {
         Stack::Scale => map_res(hex_digits, scale_value).parse(input),
         Stack::Chord => separated_list1(tag("_"), note)
             .map(Value::Chord)
             .parse(input),
+        Stack::Inversion => inversion_value.parse(input),
         Stack::Tonic => map_res(hex_digits, hex_tonic_value).parse(input),
         Stack::Octave => map_res(decimal, dec::<u8>).map(Value::Octave).parse(input),
         Stack::Duration => map_res(decimal, dec::<u16>)
@@ -148,6 +150,25 @@ fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
             .parse(input),
         Stack::Track => map_res(decimal, dec::<u8>).map(Value::Track).parse(input),
     }
+}
+
+/// An Inversion value: an optional `-` (a negative inversion moves the
+/// highest chord tone down) and decimal digits, parsed as an `i16`.
+fn inversion_value(input: &str) -> IResult<&str, Value> {
+    let (input, negative) = opt(tag("-")).parse(input)?;
+    let (input, inversion) = map_res(decimal, move |text: &str| {
+        let magnitude: i32 = text
+            .parse()
+            .map_err(|e: std::num::ParseIntError| e.to_string())?;
+        let signed = if negative.is_some() {
+            -magnitude
+        } else {
+            magnitude
+        };
+        i16::try_from(signed).map_err(|e: std::num::TryFromIntError| e.to_string())
+    })
+    .parse(input)?;
+    Ok((input, Value::Inversion(inversion)))
 }
 
 fn play_event(input: &str) -> IResult<&str, PlayEvent> {
@@ -496,6 +517,36 @@ SYNC 0 1 2 3
                 Value::Chord(vec![note_tone(-3, 0), note_tone(-1, 0), note_tone(0, 0)])
             )]
         );
+    }
+
+    #[test]
+    fn parses_inversion_values() {
+        // The Inversion stack takes a signed decimal count (roadmap.md).
+        let mil = parse("PUSH Inversion 1\nPOP Inversion\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[
+                Statement::Push(Stack::Inversion, Value::Inversion(1)),
+                Statement::Pop(Stack::Inversion),
+            ]
+        );
+        // Negative counts parse and round-trip.
+        let mil = parse("PUSH Inversion -2\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Push(Stack::Inversion, Value::Inversion(-2))]
+        );
+        assert_eq!(
+            crate::mil::emit::emit(&mil),
+            "PUSH Inversion -2\n",
+            "emit(parse(text)) != text"
+        );
+        // The i16 bounds are enforced like the note degrees.
+        assert!(parse("PUSH Inversion 32768\n").is_err());
+        assert!(parse("PUSH Inversion -32769\n").is_err());
+        assert!(parse("PUSH Inversion -32768\n").is_ok());
+        // A bare `-` is no inversion count.
+        assert!(parse("PUSH Inversion -\n").is_err());
     }
 
     #[test]

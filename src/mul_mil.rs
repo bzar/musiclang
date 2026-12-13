@@ -161,6 +161,7 @@ fn stack_of(push: &Push) -> Stack {
         Push::Octave(_) => Stack::Octave,
         Push::Tempo(_) => Stack::Tempo,
         Push::Duration(_) => Stack::Duration,
+        Push::Inversion(_) => Stack::Inversion,
         Push::Instrument(_) => Stack::Instrument,
         Push::Track(_) => Stack::Track,
     }
@@ -173,6 +174,7 @@ fn push_statement(push: &Push) -> Statement {
         Push::Octave(octave) => Value::Octave(*octave),
         Push::Tempo(tempo) => Value::Tempo(*tempo),
         Push::Duration(duration) => Value::Duration(duration.to_256ths()),
+        Push::Inversion(inversion) => Value::Inversion(*inversion),
         Push::Instrument(instrument) => Value::Instrument(*instrument),
         Push::Track(track) => Value::Track(*track),
     };
@@ -571,6 +573,64 @@ SYNC 0 1 2 3
         );
         // Multi-digit counts work like any count.
         assert_eq!(compile_to_text("12x 1"), "PLAY 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    }
+
+    // -- Chord inversions (`inv N a`, roadmap.md) -------------------------------
+
+    #[test]
+    fn golden_inv_example_from_the_roadmap() {
+        // `M inv 1 1` becomes `PUSH Chord 0_2_4 PUSH Inversion 1 PLAY 0
+        // POP Inversion POP Chord` (roadmap.md).
+        assert_eq!(
+            compile_to_text("M inv 1 1"),
+            "PUSH Chord 0_2_4\nPUSH Inversion 1\nPLAY 0\nPOP Inversion\nPOP Chord\n"
+        );
+    }
+
+    #[test]
+    fn golden_inv_pushes_pops_around_the_wrapped_expression() {
+        // The inversion brackets whatever it wraps, like any context.
+        assert_eq!(
+            compile_to_text("inv 2 { 1 3 5 }"),
+            "PUSH Inversion 2\nPLAY 0 2 4\nPOP Inversion\n"
+        );
+        // Negative counts pass through to the Inversion stack.
+        assert_eq!(
+            compile_to_text("inv -1 1"),
+            "PUSH Inversion -1\nPLAY 0\nPOP Inversion\n"
+        );
+        // Zero is the identity count but still brackets.
+        assert_eq!(
+            compile_to_text("inv 0 1"),
+            "PUSH Inversion 0\nPLAY 0\nPOP Inversion\n"
+        );
+        // The inversion sits inside the chord push: chord outside, inversion
+        // inside, so every note of the wrapped expression renders inverted.
+        assert_eq!(
+            compile_to_text("Chord 1_3_5 inv 1 1"),
+            "PUSH Chord 0_2_4\nPUSH Inversion 1\nPLAY 0\nPOP Inversion\nPOP Chord\n"
+        );
+        // And an inversion inside a chord head (the prelude `M` shape) is
+        // byte-identical to the direct `Chord` form.
+        assert_eq!(
+            compile_to_text("M inv 3 1"),
+            compile_to_text("Chord 1_3_5 inv 3 1")
+        );
+    }
+
+    #[test]
+    fn inv_inverts_every_note_of_a_wrapped_sequence() {
+        // The Inversion stack stays pushed for the whole wrapped sequence:
+        // every PLAY inside renders with the same inversion.
+        assert_eq!(
+            compile_to_text("inv 1 { 1 2 3 }"),
+            "PUSH Inversion 1\nPLAY 0 1 2\nPOP Inversion\n"
+        );
+        // Nested inversions stack: the innermost count is on top at PLAY.
+        assert_eq!(
+            compile_to_text("inv 1 inv 2 1"),
+            "PUSH Inversion 1\nPUSH Inversion 2\nPLAY 0\nPOP Inversion\nPOP Inversion\n"
+        );
     }
 
     // -- Compilation rules --------------------------------------------------
@@ -977,6 +1037,10 @@ SYNC 0 1 2
             // Wrapping and negative degrees (roadmap.md).
             "8 15 16 -1 -3",
             "Chord 1_-5 1",
+            // Chord inversions (roadmap.md).
+            "inv 1 1",
+            "M inv -2 1_3_5",
+            "inv 1 inv 2 { 1 2 3 }",
         ] {
             assert_balanced(text);
         }

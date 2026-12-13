@@ -87,6 +87,8 @@ fn value_text(value: &Value) -> String {
             .collect::<Vec<_>>()
             .join("_"),
         Value::Tonic(tonic) => format!("{tonic:X}"),
+        // Inversion is a signed decimal count (roadmap.md).
+        Value::Inversion(inversion) => inversion.to_string(),
         Value::Octave(octave) => octave.to_string(),
         Value::Duration(duration) => duration.to_string(),
         Value::Tempo(tempo) => tempo.to_string(),

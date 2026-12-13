@@ -132,6 +132,10 @@ pub enum Push {
     Tempo(u16),
     /// `1/4`, `1/2`, ... — a note duration (a fraction of a whole note).
     Duration(Duration),
+    /// `inv N ...` — a chord inversion count (roadmap.md): the MIDI renderer
+    /// moves the chord's lowest tone N octaves up (highest tone down for
+    /// negative N) around the wrapped expression.
+    Inversion(i16),
     /// A General MIDI program number.
     Instrument(u8),
     /// An explicit track number.

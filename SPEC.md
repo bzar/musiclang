@@ -13,6 +13,8 @@ The value stacks and their defaults are:
   - Hexadecimal representation for the major (ionian) scale, each note represented as semitones from tonic
 - Chord = 0
   - Chord tones as 0-based root-relative offsets, in the same notation as `_` chords in a PLAY; the root alone is the default, so chord expansion is the identity until a chord is pushed
+- Inversion = 0
+  - A signed count of chord inversions applied when the Chord stack is rendered to MIDI: a positive N moves the chord's lowest tone up an octave N times, a negative N moves the highest tone down an octave N times instead
 - Tonic = 0
   - Hexadecimal representation for C
 - Octave = 4
@@ -27,7 +29,7 @@ In addition each Track has a current position.
 
 The `PUSH <stack> <value>` and `POP <stack>` statement push/pop values to/from each stack.
 
-The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specificed track, each note expanded into the chord on top of the Chord stack. See "Note notation" for specifics.
+The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specified track, each note expanded into the chord on top of the Chord stack, re-voiced by the Inversion stack top. See "Note notation" for specifics.
 
 Track positions can be synced with `SYNC <target 1> <target 2> [target 3] [target 4] ...`. The maximum position of the target tracks is assigned to each of them.
 
@@ -194,6 +196,24 @@ PUSH Chord 0_2b_4_6b
 PLAY 0 3 4 0
 POP Chord
 ```
+
+### Inversions
+
+A chord inversion head `inv N <expr>` pushes N onto the Inversion stack around the wrapped expression, re-voicing the chord that every played note inside is expanded into when the MIL is rendered to MIDI. N is a signed decimal count: a positive N moves the chord's lowest tone up an octave N times — re-finding the lowest tone after each move — and a negative N moves the highest tone down an octave N times instead. One octave is one scale length in degrees, so a moved tone is always exactly 12 semitones above (or below) where it was, for any scale. Like every head, `inv` takes exactly one expression as its argument:
+
+```MUL
+M inv 1 1
+```
+
+```MIL
+PUSH Chord 0_2_4
+PUSH Inversion 1
+PLAY 0
+POP Inversion
+POP Chord
+```
+
+In the default C4 major context this plays C5, E4 and G4 together: the major triad with its root moved up an octave (the first inversion). `inv 3` of the same triad plays C5, E5 and G5, and `inv -1` plays C4, E4 and G3. The keyword is case-sensitive, like `Scale` and `Chord`.
 
 ### `let` definitions
 

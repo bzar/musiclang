@@ -63,6 +63,10 @@ usage error.
   (`M`/`m`/`M7`, `m7`, `Dom7#9`, `sus4`, …, and the degree shorthands
   `I`–`VII`/`i`–`vii`). The spec goes onto the Chord stack and the MIL
   renderer expands every played note into it.
+- Chord inversions: `inv N <expr>` pushes N onto the Inversion stack; when
+  the MIL renders, a positive N moves the chord's lowest tone up an octave
+  N times (a negative N moves the highest tone down instead), so
+  `M inv 1 1` plays the major triad in first inversion.
 - Context expressions push stack values around the following expression:
   the general `Scale <hex> <expr>` primitive, scale names (`major`, `dorian`,
   ...), pitch names (`F5` → Tonic + Octave), `tempo 60`, and durations
@@ -73,13 +77,14 @@ usage error.
   whole chord/scale vocabulary: 54 chords, 31 scales, and the degree
   shorthands — the base language itself has no scale or chord tables.
 
-**MIL** is a flat statement list executed against eight value stacks (Scale,
-Chord, Tonic, Octave, Duration, Tempo, Instrument, Track) with defaults per
-SPEC.md:
+**MIL** is a flat statement list executed against nine value stacks (Scale,
+Chord, Inversion, Tonic, Octave, Duration, Tempo, Instrument, Track) with
+defaults per SPEC.md:
 
 ```
 PUSH Scale 024579B   PUSH Tonic 5      set a stack value
 PUSH Chord 0_2b_4    set the chord stack (expands every played note)
+PUSH Inversion 1     re-voice the chord (lowest tone up an octave per count)
 POP Duration        pop a stack (defaults are never popped)
 PLAY 0_2b_4 - 7     play notes/pauses on the current track
 SYNC 0 1 2          sync track positions to their maximum
