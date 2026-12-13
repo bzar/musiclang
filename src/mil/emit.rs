@@ -74,8 +74,18 @@ fn accidentals(accidental: i8) -> String {
 
 fn value_text(value: &Value) -> String {
     match value {
-        // Mode and Tonic are hexadecimal in MIL text (see SPEC.md).
-        Value::Mode(mode) => mode.to_hex(),
+        // Scale and Tonic are hexadecimal in MIL text (see SPEC.md).
+        Value::Scale(scale) => scale.to_hex(),
+        // Chord is a `_`-joined note list, like the `_` chords in a PLAY.
+        Value::Chord(notes) => notes
+            .iter()
+            .map(|note| {
+                let mut text = String::new();
+                emit_note(&mut text, note);
+                text
+            })
+            .collect::<Vec<_>>()
+            .join("_"),
         Value::Tonic(tonic) => format!("{tonic:X}"),
         Value::Octave(octave) => octave.to_string(),
         Value::Duration(duration) => duration.to_string(),
@@ -88,12 +98,32 @@ fn value_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mil::{Mode, Stack};
+    use crate::mil::{Scale, Stack};
 
     #[test]
     fn emits_all_statement_kinds() {
         let mil = Mil::new(vec![
-            Statement::Push(Stack::Mode, Value::Mode(Mode::from_hex("023579A").unwrap())),
+            Statement::Push(
+                Stack::Scale,
+                Value::Scale(Scale::from_hex("023579A").unwrap()),
+            ),
+            Statement::Push(
+                Stack::Chord,
+                Value::Chord(vec![
+                    Note {
+                        degree: 0,
+                        accidental: 0,
+                    },
+                    Note {
+                        degree: 2,
+                        accidental: -1,
+                    },
+                    Note {
+                        degree: 4,
+                        accidental: 0,
+                    },
+                ]),
+            ),
             Statement::Push(Stack::Tonic, Value::Tonic(10)),
             Statement::Push(Stack::Duration, Value::Duration(128)),
             Statement::Play(vec![
@@ -123,7 +153,8 @@ mod tests {
         assert_eq!(
             emit(&mil),
             "\
-PUSH Mode 023579A
+PUSH Scale 023579A
+PUSH Chord 0_2b_4
 PUSH Tonic A
 PUSH Duration 128
 PLAY 0_2b_4# - 7

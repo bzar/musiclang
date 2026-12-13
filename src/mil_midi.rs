@@ -15,6 +15,10 @@
 //!   1 duration unit = 1 tick).
 //! - Note numbers: the SPEC formula plus 12, clamped to 0..=127, so
 //!   Octave 4 = middle C = MIDI 60.
+//! - Chord expansion: every played note is expanded into the tones on top
+//!   of the Chord stack (0-based root-relative offsets added to the note's
+//!   degree and accidental). The default chord is the root alone, so
+//!   expansion is the identity.
 //! - Fixed note-on velocity ([`VELOCITY`]); note-off uses velocity 0.
 //! - The default tempo is emitted as a set-tempo meta event at tick 0 on
 //!   track 0; tempo changes are emitted globally at the current position.
@@ -24,7 +28,7 @@
 
 use wmidi::{Channel, MidiMessage, Note, ProgramNumber, U7, Velocity};
 
-use crate::mil::{Mil, Mode, PlayEvent, Stack, Statement, Value};
+use crate::mil::{Mil, PlayEvent, Scale, Stack, Statement, Value};
 
 /// Fixed note-on velocity for all notes.
 const VELOCITY: u8 = 100;
@@ -224,7 +228,8 @@ impl State {
     }
 
     fn play(&mut self, events: &[PlayEvent]) {
-        let mode = self.top_mode().clone();
+        let scale = self.top_scale().clone();
+        let chord = self.top_chord().to_vec();
         let tonic = self.top_tonic();
         let octave = self.top_octave();
         let duration = u32::from(self.top_duration());
@@ -234,18 +239,25 @@ impl State {
             let tick = self.positions[track];
             match event {
                 PlayEvent::Notes(notes) => {
+                    // Chord expansion: every played note sounds as a chord
+                    // tone group from the top of the Chord stack (0-based
+                    // offsets from the note).
                     for note in notes {
-                        let midi = note_value(
-                            mode.note_semitones(note.degree, note.accidental, tonic, octave) + 12,
-                        );
-                        self.tracks[track].push(Event::Message {
-                            tick,
-                            message: MidiMessage::NoteOn(channel, midi, velocity_value()),
-                        });
-                        self.tracks[track].push(Event::Message {
-                            tick: tick + duration,
-                            message: MidiMessage::NoteOff(channel, midi, zero_velocity()),
-                        });
+                        for tone in &chord {
+                            let degree = note.degree.saturating_add(tone.degree);
+                            let accidental = note.accidental.saturating_add(tone.accidental);
+                            let midi = note_value(
+                                scale.note_semitones(degree, accidental, tonic, octave) + 12,
+                            );
+                            self.tracks[track].push(Event::Message {
+                                tick,
+                                message: MidiMessage::NoteOn(channel, midi, velocity_value()),
+                            });
+                            self.tracks[track].push(Event::Message {
+                                tick: tick + duration,
+                                message: MidiMessage::NoteOff(channel, midi, zero_velocity()),
+                            });
+                        }
                     }
                     self.positions[track] = tick + duration;
                 }
@@ -292,10 +304,16 @@ impl State {
             .expect("stacks are never empty")
     }
 
-    fn top_mode(&self) -> &Mode {
-        self.top(Stack::Mode)
-            .as_mode()
-            .expect("Mode stack holds Mode values")
+    fn top_scale(&self) -> &Scale {
+        self.top(Stack::Scale)
+            .as_scale()
+            .expect("Scale stack holds Scale values")
+    }
+
+    fn top_chord(&self) -> &[crate::mil::Note] {
+        self.top(Stack::Chord)
+            .as_chord()
+            .expect("Chord stack holds Chord values")
     }
 
     fn top_tonic(&self) -> u8 {
@@ -440,6 +458,8 @@ mod tests {
 
     #[test]
     fn chord_notes_sound_together() {
+        // `_`-joined notes are one event; with the default Chord stack (the
+        // root alone) expansion is the identity.
         let midi = compile(&parse("PLAY 0_2\n").unwrap());
         assert_eq!(
             midi.tracks[0],
@@ -449,6 +469,122 @@ mod tests {
                 on(Channel::Ch1, 0, 64),
                 off(Channel::Ch1, 64, 60),
                 off(Channel::Ch1, 64, 64),
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_stack_expands_played_notes() {
+        // The top of the Chord stack expands every played note: degree 0
+        // with tones 0_2_4 sounds C4, E4, G4 together.
+        let midi = compile(&parse("PUSH Chord 0_2_4\nPLAY 0\nPOP Chord\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                on(Channel::Ch1, 0, 64),
+                on(Channel::Ch1, 0, 67),
+                off(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 64, 64),
+                off(Channel::Ch1, 64, 67),
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_stack_expands_every_note_of_a_run() {
+        // Each note of the run is expanded: 0 → C4 E4 G4, 2 (E4) → E4 G4 B4.
+        let midi = compile(&parse("PUSH Chord 0_2_4\nPLAY 0 2\nPOP Chord\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                on(Channel::Ch1, 0, 64),
+                on(Channel::Ch1, 0, 67),
+                off(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 64, 64),
+                off(Channel::Ch1, 64, 67),
+                on(Channel::Ch1, 64, 64),
+                on(Channel::Ch1, 64, 67),
+                on(Channel::Ch1, 64, 71),
+                off(Channel::Ch1, 128, 64),
+                off(Channel::Ch1, 128, 67),
+                off(Channel::Ch1, 128, 71),
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_stack_tones_take_accidentals() {
+        // A minor triad: the flat applies to the tone's degree.
+        let midi = compile(&parse("PUSH Chord 0_2b_4\nPLAY 0\nPOP Chord\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                on(Channel::Ch1, 0, 63),
+                on(Channel::Ch1, 0, 67),
+                off(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 64, 63),
+                off(Channel::Ch1, 64, 67),
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_stack_negative_tones_count_down_from_the_root() {
+        // Tones -3 and -1 wrap below the tonic: G3 and B3 under C4.
+        let midi = compile(&parse("PUSH Chord -3_-1_0\nPLAY 0\nPOP Chord\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 55),
+                on(Channel::Ch1, 0, 59),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 55),
+                off(Channel::Ch1, 64, 59),
+                off(Channel::Ch1, 64, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_stack_tones_wrap_over_the_scale_length() {
+        // Tone 7 is the tonic an octave up: C4 and C5.
+        let midi = compile(&parse("PUSH Chord 0_7\nPLAY 0\nPOP Chord\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                on(Channel::Ch1, 0, 72),
+                off(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 64, 72),
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_pop_restores_the_default() {
+        // After POP Chord the root-only default is back: the second note is
+        // a single C4, not a triad.
+        let midi = compile(&parse("PUSH Chord 0_2_4\nPLAY 0\nPOP Chord\nPLAY 0\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                on(Channel::Ch1, 0, 64),
+                on(Channel::Ch1, 0, 67),
+                off(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 64, 64),
+                off(Channel::Ch1, 64, 67),
+                on(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 128, 60),
             ]
         );
     }
@@ -544,7 +680,7 @@ mod tests {
 
     #[test]
     fn wrapped_degrees_sound_an_octave_up() {
-        // MIL degree 7 wraps past the 7-note mode: the tonic an octave up.
+        // MIL degree 7 wraps past the 7-note scale: the tonic an octave up.
         // Degree 0 is middle C (MIDI 60), so degree 7 is C5 = MIDI 72.
         let midi = compile(&parse("PLAY 7\n").unwrap());
         assert_eq!(
@@ -558,12 +694,30 @@ mod tests {
     }
 
     #[test]
-    fn pentatonic_degrees_wrap_over_the_mode_length() {
+    fn negative_degrees_sound_in_preceding_octaves() {
+        // MIL degree -1 is the note before the tonic: B3 (MIDI 59); degree
+        // -3 is G3 (MIDI 55). Negative indices wrap below the scale into the
+        // preceding octaves.
+        let midi = compile(&parse("PLAY -1 -3\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 59),
+                off(Channel::Ch1, 64, 59),
+                on(Channel::Ch1, 64, 55),
+                off(Channel::Ch1, 128, 55),
+            ]
+        );
+    }
+
+    #[test]
+    fn pentatonic_degrees_wrap_over_the_scale_length() {
         // The MIL that `Scale 02479 { 1 2 3 4 5 6 }` compiles to (Step 2 of
         // functions-plan.md): MUL degree 6 (MIL degree 5) wraps over the
-        // 5-note mode — the tonic an octave up — instead of running off its
-        // end. The mode digits are 0 2 4 7 9 semitones above the tonic.
-        let midi = compile(&parse("PUSH Mode 02479\nPLAY 0 1 2 3 4 5\nPOP Mode\n").unwrap());
+        // 5-note scale — the tonic an octave up — instead of running off its
+        // end. The scale digits are 0 2 4 7 9 semitones above the tonic.
+        let midi = compile(&parse("PUSH Scale 02479\nPLAY 0 1 2 3 4 5\nPOP Scale\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -588,7 +742,7 @@ mod tests {
     fn extra_pops_never_reach_below_the_defaults() {
         // Hand-edited MIL can pop more than it pushes; the bottom default
         // values are never popped, so PLAY still sees the defaults.
-        let midi = compile(&parse("POP Mode\nPOP Tonic\nPLAY 0\n").unwrap());
+        let midi = compile(&parse("POP Scale\nPOP Tonic\nPLAY 0\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![

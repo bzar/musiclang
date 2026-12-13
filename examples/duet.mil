@@ -12,14 +12,30 @@ PUSH Track 2
 PUSH Tonic 0
 PUSH Octave 3
 PUSH Duration 128
-PLAY 0_2_4
-PLAY 1_3b_5
-PLAY 2_4b_6
-PLAY 1_3b_5
-PLAY 2_4b_6
-PLAY 1_3b_5
-PLAY 0_2_4
-PLAY 1_3b_5
+PUSH Chord 0_2_4
+PLAY 0
+POP Chord
+PUSH Chord 0_2b_4
+PLAY 1
+POP Chord
+PUSH Chord 0_2b_4
+PLAY 2
+POP Chord
+PUSH Chord 0_2b_4
+PLAY 1
+POP Chord
+PUSH Chord 0_2b_4
+PLAY 2
+POP Chord
+PUSH Chord 0_2b_4
+PLAY 1
+POP Chord
+PUSH Chord 0_2_4
+PLAY 0
+POP Chord
+PUSH Chord 0_2b_4
+PLAY 1
+POP Chord
 POP Duration
 POP Octave
 POP Tonic

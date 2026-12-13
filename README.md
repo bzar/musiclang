@@ -49,31 +49,37 @@ usage error.
 
 **MUL** is a whitespace-separated sequence of expressions:
 
-- Notes are 1-based scale degrees (`1` = the tonic), with `#`/`b` accidentals
-  (`3b`); `-` is a pause. Notes joined with `_` sound together
-  (`1_3_5`).
+- Notes are 1-based scale degrees (`1` = the tonic; there is no `0`), with
+  `#`/`b` accidentals (`3b`); `-` is a pause. Degrees wrap over the scale
+  length into the next octave (`8` = the tonic an octave up) and negative
+  degrees count down from the tonic (`-1` = the note before it, `-3` = G3 in
+  C4 major). Notes joined with `_` sound together (`1_3_5`).
 - `{ ... }` groups a sequence; `[ ... ]` runs expressions concurrently, each
   on its own track.
-- Chord expressions wrap the following expression, expanding every note into
-  a chord: the general `Chord <spec> <expr>` primitive plus the prelude's
-  vocabulary (`M`/`m`/`M7`, `m7`, `Dom7#9`, `sus4`, …, and the degree
-  shorthands `I`–`VII`/`i`–`vii`).
+- Repetition: `Nx` (a digit run plus `x`) wraps an expression in N copies —
+  `3x { 1 2 }` desugars to `{ { 1 2 } { 1 2 } { 1 2 } }`.
+- Chord expressions wrap the following expression in a chord: the general
+  `Chord <spec> <expr>` primitive plus the prelude's vocabulary
+  (`M`/`m`/`M7`, `m7`, `Dom7#9`, `sus4`, …, and the degree shorthands
+  `I`–`VII`/`i`–`vii`). The spec goes onto the Chord stack and the MIL
+  renderer expands every played note into it.
 - Context expressions push stack values around the following expression:
-  the general `Scale <hex> <expr>` primitive, mode names (`major`, `dorian`,
+  the general `Scale <hex> <expr>` primitive, scale names (`major`, `dorian`,
   ...), pitch names (`F5` → Tonic + Octave), `tempo 60`, and durations
   (`1/4`, `1/2` ... fractions of a whole note).
 - Top-level `let` items define constants and functions as parse-time sugar
   (`let m7 a = Chord 1_3b_5_7b a`). The built-in prelude
   (`src/mul/prelude.mul`, always loaded for MUL inputs) uses them for the
   whole chord/scale vocabulary: 54 chords, 31 scales, and the degree
-  shorthands — the base language itself has no mode or chord tables.
+  shorthands — the base language itself has no scale or chord tables.
 
-**MIL** is a flat statement list executed against seven value stacks (Mode,
-Tonic, Octave, Duration, Tempo, Instrument, Track) with defaults per
+**MIL** is a flat statement list executed against eight value stacks (Scale,
+Chord, Tonic, Octave, Duration, Tempo, Instrument, Track) with defaults per
 SPEC.md:
 
 ```
-PUSH Mode 024579B   PUSH Tonic 5      set a stack value
+PUSH Scale 024579B   PUSH Tonic 5      set a stack value
+PUSH Chord 0_2b_4    set the chord stack (expands every played note)
 POP Duration        pop a stack (defaults are never popped)
 PLAY 0_2b_4 - 7     play notes/pauses on the current track
 SYNC 0 1 2          sync track positions to their maximum

@@ -6,25 +6,25 @@
 //!
 //! # Extending MUL
 //!
-//! MUL is meant to grow (more chords, more modes, ...). The extension points
+//! MUL is meant to grow (more chords, more scales, ...). The extension points
 //! are kept small and data-driven so adding a feature is a local change:
 //!
-//! - **New scale modes / chord qualities**: add a `let` line to the built-in
+//! - **New scales / chord qualities**: add a `let` line to the built-in
 //!   prelude (`src/mul/prelude.mul`) over the `Scale` and `Chord` primitives
 //!   — e.g. `let alt a = Scale 013468A a` or `let m7 a = Chord 1_3b_5_7b a`.
-//!   The vocabulary is pure prelude sugar; the base language has no mode or
+//!   The vocabulary is pure prelude sugar; the base language has no scale or
 //!   chord tables.
 //! - **New context expressions** (tempo-like settings): add a variant to
 //!   [`Push`].
 //! - **New expression forms**: add a variant to [`Expr`].
 //!
-//! The AST is *semantic*: surface forms such as mode names (`dorian`) and
-//! pitch names (`C4`) are resolved to values (hex modes, semitone tonics) as
+//! The AST is *semantic*: surface forms such as scale names (`dorian`) and
+//! pitch names (`C4`) are resolved to values (hex scales, semitone tonics) as
 //! they are built, so the compiler works with resolved data rather than
 //! strings. Chord definitions are the exception: specs stay in source form
 //! (1-based degrees with accidentals) so `--ast` dumps stay readable.
 
-use crate::mil::Mode;
+use crate::mil::Scale;
 
 pub mod parser;
 
@@ -70,12 +70,13 @@ pub enum Expr {
     /// `[ ... ]` concurrent block; each expression is assigned its own track
     /// and the tracks are synced with the current one (see SPEC.md).
     Concurrent(Vec<Expr>),
-    /// A chord expression wrapping an inner expression: every played note of
-    /// the inner expression is expanded into the chord's tones. The chord
-    /// vocabulary (`M`/`m`/`M7`, `m7`, `Dom7#9`, `I`–`vii`, ...) lives in the
-    /// prelude, defined over the `Chord <spec>` primitive.
+    /// A chord expression wrapping an inner expression: the chord's tones
+    /// go on the Chord stack around the inner compilation, and the MIL
+    /// renderer expands every played note into them. The chord vocabulary
+    /// (`M`/`m`/`M7`, `m7`, `Dom7#9`, `I`–`vii`, ...) lives in the prelude,
+    /// defined over the `Chord <spec>` primitive.
     Chord(Chord),
-    /// A context expression (mode, tonic, tempo, duration, ...) that pushes
+    /// A context expression (scale, tonic, tempo, duration, ...) that pushes
     /// stack values, wraps an inner expression, then pops them.
     Context(Context),
     /// A reference to a `let` parameter — **transient sugar** (Step 1 of
@@ -88,10 +89,13 @@ pub enum Expr {
 
 /// A chord expression: a note spec applied to an inner expression.
 ///
-/// Each note in `inner` is expanded into the chord's tones. `spec` lists the
-/// tones root-relative, in the same notation as `_` chords (1-based degrees
-/// with `#`/`b` accidentals): `1_3b_5_7b` is a minor 7th chord, `1_3_5` a
-/// major triad. The degree chords `I`–`VII` (major) and `i`–`vii` (minor)
+/// The compiler pushes `spec` (as 0-based root-relative offsets) onto the
+/// MIL Chord stack around the compilation of `inner`, so every played note
+/// of `inner` is expanded into the chord's tones when the MIL is rendered.
+/// `spec` lists the tones root-relative, in the same notation as `_` chords
+/// (1-based degrees with `#`/`b` accidentals): `1_3b_5_7b` is a minor 7th
+/// chord, `1_3_5` a major triad. Degrees may also be negative, counting down
+/// from the root. The degree chords `I`–`VII` (major) and `i`–`vii` (minor)
 /// are prelude constants over this form: `I` ≡ `Chord 1_3_5 1` ≡ `M 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chord {
@@ -118,8 +122,8 @@ pub struct Context {
 /// context expression**, add a variant here (and a parser rule in Step 6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Push {
-    /// `dorian`, `major`, ... — a resolved scale mode.
-    Mode(Mode),
+    /// `dorian`, `major`, ... — a resolved scale.
+    Scale(Scale),
     /// A pitch-name tonic's semitone offset (0–11), e.g. `F5` → 5.
     Tonic(u8),
     /// An octave, e.g. the `5` in `F5`.
@@ -150,13 +154,19 @@ pub enum Literal {
 
 /// A single MUL note: a 1-based scale degree plus a net accidental.
 ///
-/// MUL notes are 1-based (1 = the first note of the scale); MIL notes are
-/// 0-based, so the MUL → MIL compiler subtracts one. `accidental` is `#` = +1,
-/// `b` = -1 (e.g. `3b` → `{ degree: 3, accidental: -1 }`).
+/// MUL counts notes from 1 — there is no zeroth note (`0` is a parse
+/// error). Positive degrees wrap over the scale length with octave
+/// increments (`8` is the tonic an octave up); negative degrees count down
+/// from the tonic into the preceding octaves (`-1` is the note before the
+/// tonic, `-3` in C4 major is G3). MIL notes are 0-based scale indices, so
+/// the MUL → MIL compiler maps a positive degree `n` to `n - 1` and keeps
+/// negative degrees unchanged.
+///
+/// `accidental` is `#` = +1, `b` = -1 (e.g. `3b` → `{ degree: 3, accidental: -1 }`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoteTok {
-    /// 1-based scale degree.
-    pub degree: u16,
+    /// 1-based scale degree; negative for notes below the tonic, never 0.
+    pub degree: i16,
     /// Net semitone adjustment from `#`/`b` suffixes.
     pub accidental: i8,
 }
@@ -221,7 +231,7 @@ pub fn letter_semitones(letter: char) -> Option<u8> {
 mod tests {
     use super::*;
 
-    fn note(degree: u16) -> Expr {
+    fn note(degree: i16) -> Expr {
         Expr::Literal(Literal::Notes(vec![NoteTok {
             degree,
             accidental: 0,
@@ -376,7 +386,7 @@ mod tests {
             ctx(vec![Push::Duration(Duration::new(1, 2))], note(1)),
         ]);
         let expr = ctx(
-            vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
+            vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
             ctx(
                 vec![Push::Tonic(5), Push::Octave(5)],
                 ctx(
@@ -392,7 +402,7 @@ mod tests {
         };
         assert_eq!(
             outer.pushes,
-            vec![Push::Mode(Mode::from_hex("023579A").unwrap())]
+            vec![Push::Scale(Scale::from_hex("023579A").unwrap())]
         );
 
         let Expr::Context(tonic) = &*outer.inner else {

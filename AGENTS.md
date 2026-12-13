@@ -18,8 +18,8 @@ You are building a compiler for MusicLang. The two representations of the langua
 
 - Make MUL and MIL domain types in separate modules mlc::mul and mlc::mil
 - Make sans-io compilers for MUL-MIL and MIL-MIDI in separate modules mlc::mul_mil and mlc::mil_midi
-- The MUL base language has two vocabulary primitives, `Scale <hex> <expr>` (mode push) and `Chord <spec> <expr>` (chord expansion), plus top-level `let` items (constants and functions via parse-time substitution)
-- The built-in prelude `src/mul/prelude.mul` (embedded with `include_str!`) is always loaded for MUL inputs: the full chord/scale/degree vocabulary as `let` definitions over those primitives. Prelude names are reserved; to add a mode or chord, add a prelude line — the base language has no mode or chord tables
+- The MUL base language has two vocabulary primitives, `Scale <hex> <expr>` (scale push) and `Chord <spec> <expr>` (chord push), plus top-level `let` items (constants and functions via parse-time substitution); repetition `Nx a` also desugars at parse time (to a sequence of N copies of `a`)
+- The built-in prelude `src/mul/prelude.mul` (embedded with `include_str!`) is always loaded for MUL inputs: the full chord/scale/degree vocabulary as `let` definitions over those primitives. Prelude names are reserved; to add a scale or chord, add a prelude line — the base language has no scale or chord tables
 
 ## Tech stack
 

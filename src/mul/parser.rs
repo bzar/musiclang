@@ -17,6 +17,14 @@
 //! its body parses (define-before-use, no recursion), and duplicate names are
 //! rejected. The final [`Mul`] AST never contains [`Expr::Ref`] nodes.
 //!
+//! # Repetition (`Nx a`)
+//!
+//! A word of digits followed by `x` (`3x`, `12x`) is a repetition head
+//! (roadmap.md): `Nx a` desugars at parse time to a sequence of N copies of
+//! `a` — `3x { 1 2 }` is `{ { 1 2 } { 1 2 } { 1 2 } }` — so the compiler
+//! never sees repetition. The count may be more than one digit; `0x` wraps
+//! nothing (an empty sequence).
+//!
 //! Errors carry a message (nom 8 dropped `VerboseError`, so the parser uses
 //! its own [`MulErr`] error type); positions are rendered via
 //! [`crate::position`] in [`parse`].
@@ -28,7 +36,7 @@
 //! the full chord/scale vocabulary (`chords_and_scales.md`) plus the degree
 //! shorthands (`I`–`vii`) are `let` definitions over the `Scale`/`Chord`
 //! primitives, available in every MUL file compiled through the CLI. The
-//! base language has no built-in mode or chord tables — vocabulary words are
+//! base language has no built-in scale or chord tables — vocabulary words are
 //! prelude names only. Prelude names are reserved — a user file redefining
 //! one is an error. [`parse`] stays prelude-free as the pure test entry
 //! point: it knows only the primitives.
@@ -39,7 +47,7 @@ use nom::{
     error::{ErrorKind, ParseError},
 };
 
-use crate::mil::Mode;
+use crate::mil::Scale;
 
 use super::{Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, letter_semitones};
 
@@ -98,7 +106,7 @@ pub fn parse(text: &str) -> Result<Mul, String> {
 /// loaded before every user file, covering the full chord/scale vocabulary of
 /// `chords_and_scales.md` plus the degree shorthands (`I`–`vii`, as constants
 /// over `M`/`m`). The vocabulary is pure prelude sugar over the `Scale`/`Chord`
-/// primitives — the base language (and [`parse`]) has no mode or chord tables.
+/// primitives — the base language (and [`parse`]) has no scale or chord tables.
 const PRELUDE: &str = include_str!("prelude.mul");
 
 /// Parse MUL text with the prelude loaded: the prelude's `let` definitions
@@ -398,17 +406,24 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         Some(WordKind::Pause) => Ok((input, pause_expr())),
         // `Scale`/`Chord` (Step 2 of functions-plan.md): the spec is a raw
         // word (not an expression), then exactly one wrapped expression.
-        // `Scale` desugars to a mode-push context at parse time; `Chord`
+        // `Scale` desugars to a scale-push context at parse time; `Chord`
         // becomes a chord expression over the note spec.
         Some(WordKind::Scale) => {
-            let (input, mode) = scale_spec(input)?;
+            let (input, scale) = scale_spec(input)?;
             let (input, inner) = head_arg(input, scope, params, w)?;
-            Ok((input, context_expr(vec![Push::Mode(mode)], inner)))
+            Ok((input, context_expr(vec![Push::Scale(scale)], inner)))
         }
         Some(WordKind::ChordSpec) => {
             let (input, notes) = chord_spec(input)?;
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, chord_expr(notes, inner)))
+        }
+        // Repetition (`Nx a`, roadmap.md): desugars at parse time to a
+        // sequence of N copies of the wrapped expression — `3x { 1 2 }` is
+        // `{ { 1 2 } { 1 2 } { 1 2 } }`. `0x` wraps nothing.
+        Some(WordKind::Repeat(count)) => {
+            let (input, inner) = head_arg(input, scope, params, w)?;
+            Ok((input, Expr::Sequence(vec![inner; count as usize])))
         }
         Some(WordKind::Tempo) => {
             let input = skip_ws(input);
@@ -438,10 +453,14 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(pushes, inner)))
         }
-        // 4. Unknown word.
+        // 4. Unknown word — or the zeroth note, which does not exist in MUL.
         None => Err(nom::Err::Failure(MulErr::new(
             word_start,
-            format!("unknown word `{w}`"),
+            if is_zero_note(w) {
+                ZERO_NOTE.to_string()
+            } else {
+                format!("unknown word `{w}`")
+            },
         ))),
     }
 }
@@ -520,6 +539,9 @@ enum WordKind {
     Scale,
     /// `Chord` — the `_`-joined note spec word follows.
     ChordSpec,
+    /// `Nx` — a repetition count (`3x`, `12x`): the following expression is
+    /// repeated N times (roadmap.md).
+    Repeat(u16),
     Tempo,
     Duration(Duration),
     Pitch {
@@ -533,9 +555,10 @@ enum WordKind {
 /// complete expression (yet) or is malformed.
 ///
 /// The base language knows only the primitives: `Scale`/`Chord` heads,
-/// `tempo`, pitch names, notes/durations/fractions, and pause. The chord and
-/// mode vocabulary (`M`, `m7`, `dorian`, `I`, ...) is prelude sugar resolved
-/// against the scope before this runs, so it never appears here.
+/// repetition counts (`3x`), `tempo`, pitch names, notes/durations/fractions,
+/// and pause. The chord and scale vocabulary (`M`, `m7`, `dorian`, `I`, ...) is
+/// prelude sugar resolved against the scope before this runs, so it never
+/// appears here.
 ///
 /// Checks are ordered so that longer keywords win over shorter, overlapping
 /// forms (`Scale`/`Chord` before a pitch name starting with `C`).
@@ -558,13 +581,21 @@ fn classify_word(w: &str) -> Option<WordKind> {
         let (tonic, octave) = parse_pitch_name(w)?;
         return Some(WordKind::Pitch { tonic, octave });
     }
-    // Digit-starting words: `_` chords, `/` durations, or plain notes.
-    if first.is_ascii_digit() {
+    // Digit-starting words: `_` chords, `/` durations, repetition counts
+    // (`3x`, `12x`), or plain notes. A leading `-` before a digit marks a
+    // negative note (`-1` is the note before the tonic); the word `-` alone
+    // is the pause, checked below.
+    if first.is_ascii_digit()
+        || (first == '-' && w.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+    {
         if w.contains('_') {
             return Some(WordKind::ChordNotes(parse_chord_notes(w)?));
         }
         if w.contains('/') {
             return Some(WordKind::Duration(parse_fraction(w)?));
+        }
+        if let Some(count) = parse_repeat_count(w) {
+            return Some(WordKind::Repeat(count));
         }
         return Some(WordKind::Note(parse_note(w)?));
     }
@@ -573,6 +604,32 @@ fn classify_word(w: &str) -> Option<WordKind> {
         return Some(WordKind::Pause);
     }
     None
+}
+
+/// The error message for the zeroth note: MUL counts from 1, so `0` does
+/// not exist (`-1` is the note before the tonic instead).
+const ZERO_NOTE: &str =
+    "note `0` does not exist: MUL notes are 1-based (`1` is the tonic, `-1` the note before it)";
+
+/// Whether `w` is note-shaped (a plain note or a `_` chord, with optional
+/// accidentals) and names the zeroth degree somewhere. MUL counts from 1:
+/// there is no zeroth note, so `0` (and `0` inside a chord) is a dedicated
+/// error rather than an unknown word. Repetition heads (`0x`) and duration
+/// fractions (`0/4`) are not notes and never match.
+fn is_zero_note(w: &str) -> bool {
+    if w == "-" || w.contains('/') || parse_repeat_count(w).is_some() {
+        return false;
+    }
+    let parts: Vec<&str> = if w.contains('_') {
+        w.split('_').collect()
+    } else {
+        vec![w]
+    };
+    parts.iter().any(|part| {
+        let digits = part.strip_prefix('-').unwrap_or(part);
+        let digits: String = digits.chars().take_while(|c| c.is_ascii_digit()).collect();
+        !digits.is_empty() && digits.chars().all(|c| c == '0')
+    })
 }
 
 /// Parse a `_`-joined chord: each `_`-separated part is a note.
@@ -589,6 +646,18 @@ fn parse_fraction(w: &str) -> Option<Duration> {
         return None; // More than one `/`.
     }
     Some(Duration::new(num, den))
+}
+
+/// Parse a repetition count word: one or more ASCII digits followed by a
+/// lowercase `x` (`3x`, `12x`; roadmap.md). `0x` is a valid count (repeating
+/// zero times wraps nothing); a word that does not fit the form — or a count
+/// too large for a `u16` — is not a repetition word.
+fn parse_repeat_count(w: &str) -> Option<u16> {
+    let digits = w.strip_suffix('x')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Parse a pitch name: a pitch letter, optional `#`/`b` accidentals, and an
@@ -621,9 +690,20 @@ fn parse_pitch_name(w: &str) -> Option<(u8, Option<u8>)> {
     Some((tonic, octave))
 }
 
-/// Parse a single note: leading digits (degree) followed by `#`/`b` accidentals.
+/// Parse a single note: an optional leading `-`, 1-based degree digits,
+/// then `#`/`b` accidentals.
+///
+/// MUL counts notes from 1 — there is no zeroth note: positive degrees
+/// count up from the tonic, negative degrees count down from it (`-1` is
+/// the note before the tonic, wrapping into preceding octaves). The degree
+/// must fit an `i16` (MIL scale indices are `i16`); `0`, `-0`, and
+/// malformed words are not notes.
 fn parse_note(w: &str) -> Option<NoteTok> {
-    let mut chars = w.chars().peekable();
+    let (negative, rest) = match w.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, w),
+    };
+    let mut chars = rest.chars().peekable();
     let mut degree_str = String::new();
     while let Some(&c) = chars.peek() {
         if c.is_ascii_digit() {
@@ -633,10 +713,18 @@ fn parse_note(w: &str) -> Option<NoteTok> {
             break;
         }
     }
-    if degree_str.is_empty() {
+    if degree_str.is_empty() || degree_str.bytes().all(|b| b == b'0') {
         return None;
     }
-    let degree: u16 = degree_str.parse().ok()?;
+    let magnitude: u32 = degree_str.parse().ok()?;
+    if magnitude > i16::MAX as u32 {
+        return None;
+    }
+    let degree = if negative {
+        -(magnitude as i16)
+    } else {
+        magnitude as i16
+    };
     let mut accidental: i8 = 0;
     for c in chars {
         match c {
@@ -649,9 +737,9 @@ fn parse_note(w: &str) -> Option<NoteTok> {
 }
 
 /// Read the hex spec word after `Scale` and validate it with
-/// [`Mode::from_hex`] (case-insensitive, any length >= 1; Step 2 of
+/// [`Scale::from_hex`] (case-insensitive, any length >= 1; Step 2 of
 /// functions-plan.md). The error points at the spec word.
-fn scale_spec<'a>(input: &'a str) -> PResult<'a, Mode> {
+fn scale_spec<'a>(input: &'a str) -> PResult<'a, Scale> {
     let spec_start = skip_ws(input);
     let (input, spec) = match word(spec_start) {
         Ok(ok) => ok,
@@ -662,8 +750,8 @@ fn scale_spec<'a>(input: &'a str) -> PResult<'a, Mode> {
             )));
         }
     };
-    match Mode::from_hex(spec) {
-        Some(mode) => Ok((input, mode)),
+    match Scale::from_hex(spec) {
+        Some(scale) => Ok((input, scale)),
         None => Err(nom::Err::Failure(MulErr::new(
             spec_start,
             format!("invalid hex scale spec `{spec}`"),
@@ -688,7 +776,11 @@ fn chord_spec<'a>(input: &'a str) -> PResult<'a, Vec<NoteTok>> {
         Some(notes) => Ok((input, notes)),
         None => Err(nom::Err::Failure(MulErr::new(
             spec_start,
-            format!("invalid chord spec `{spec}`"),
+            if is_zero_note(spec) {
+                ZERO_NOTE.to_string()
+            } else {
+                format!("invalid chord spec `{spec}`")
+            },
         ))),
     }
 }
@@ -722,7 +814,7 @@ fn pause_expr() -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mil::Mode;
+    use crate::mil::Scale;
     use crate::mul::{Chord, Context, Duration, Expr, Literal, NoteTok, Push};
 
     #[test]
@@ -750,6 +842,49 @@ mod tests {
             mul.exprs(),
             &[note(3, -1), note(4, 1), note(5, 2), note(6, -2),]
         );
+    }
+
+    #[test]
+    fn parses_negative_notes() {
+        // `-1` is the first scale note before the tonic (B3 in C4 major),
+        // `-3` is G3: negative degrees count down from the tonic into the
+        // preceding octaves. The parser keeps them as-is; the compiler maps
+        // them to the same negative MIL indices.
+        let mul = parse("-1 -3").unwrap();
+        assert_eq!(mul.exprs(), &[note(-1, 0), note(-3, 0)]);
+        // With accidentals, and inside `_` chords.
+        let mul = parse("-1b 3#_-7").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[
+                note(-1, -1),
+                Expr::Literal(Literal::Notes(vec![n(3, 1), n(-7, 0)])),
+            ]
+        );
+        // The degree must fit i16, like MIL indices.
+        assert!(parse("-32768").is_err()); // i16::MIN is unreachable: magnitudes cap at i16::MAX
+        assert!(parse("-32767").is_ok());
+        assert!(parse("32768").is_err());
+    }
+
+    #[test]
+    fn rejects_zero_notes() {
+        // MUL counts from 1: there is no zeroth note (`-1` is the note
+        // before the tonic instead). The error is dedicated, not
+        // "unknown word".
+        let err = parse("0").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(parse("-0").is_err());
+        assert!(parse("0b").is_err());
+        assert!(parse("1_0_5").is_err());
+        let err = parse("1_0_5").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        let err = parse("Chord 1_0_5 1").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        // Repetition heads (`0x`) and the pause (`-`) are not notes.
+        assert!(parse("0x 1").is_ok());
+        assert!(parse("-").is_ok());
+        assert!(parse("0/4 1").is_ok()); // a zero duration is fine
     }
 
     #[test]
@@ -861,27 +996,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_mode_wrapping_a_sequence() {
+    fn parses_a_scale_wrapping_a_sequence() {
         // dorian { 1 3 5 } — `dorian` is a prelude definition over
-        // `Scale 023579A`, desugaring to a mode-push context.
+        // `Scale 023579A`, desugaring to a scale-push context.
         let mul = parse_with_prelude("dorian { 1 3 5 }").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])),
             })]
         );
     }
 
     #[test]
-    fn parses_a_mode_wrapping_a_single_note() {
+    fn parses_a_scale_wrapping_a_single_note() {
         // major 1
         let mul = parse_with_prelude("major 1").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Mode(Mode::from_hex("024579B").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_hex("024579B").unwrap())],
                 inner: Box::new(note(1, 0)),
             })]
         );
@@ -997,7 +1132,7 @@ dorian F5 tempo 60 1/4 {
             }),
         ]);
         let expected = Expr::Context(Context {
-            pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
+            pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
             inner: Box::new(Expr::Context(Context {
                 pushes: vec![Push::Tonic(5), Push::Octave(5)],
                 inner: Box::new(Expr::Context(Context {
@@ -1024,7 +1159,7 @@ G major {
         let expected = Expr::Context(Context {
             pushes: vec![Push::Tonic(7)],
             inner: Box::new(Expr::Context(Context {
-                pushes: vec![Push::Mode(Mode::from_hex("024579B").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_hex("024579B").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])),
             })),
         });
@@ -1185,12 +1320,12 @@ G major {
     #[test]
     fn let_parameter_inside_nested_heads() {
         // `let f a = dorian M7 a` + `f 1`: the parameter lands inside two
-        // nested prelude definitions (a mode context around a chord).
+        // nested prelude definitions (a scale context around a chord).
         let mul = parse_with_prelude("let f a = dorian M7 a\nf 1").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
                 inner: Box::new(chord(maj7_spec(), note(1, 0))),
             })]
         );
@@ -1203,7 +1338,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0)])),
             })]
         );
@@ -1249,7 +1384,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Sequence(vec![Expr::Context(Context {
-                pushes: vec![Push::Mode(Mode::from_hex("023579A").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(3, 0)])),
             })])]
         );
@@ -1293,7 +1428,7 @@ G major {
     #[test]
     fn rejects_recursive_let() {
         // Define-before-use: an unclassifiable name inside its own body is
-        // an unknown word. (`xy` is not a pitch letter, ... ; chord/mode
+        // an unknown word. (`xy` is not a pitch letter, ... ; chord/scale
         // vocabulary lives in the prelude, which `parse` does not load.)
         assert!(parse("let xy a = { xy a }").is_err());
         // Note: single letters that are pitch names (`f`, `g`, `c`, ...)
@@ -1455,7 +1590,7 @@ G major {
             "prelude should define exactly the table vocabulary plus degrees"
         );
         // Chords and scales: one-argument functions (`a` supplies the root);
-        // chord bodies are chord expressions, scale bodies mode contexts.
+        // chord bodies are chord expressions, scale bodies scale contexts.
         for name in chords.iter().chain(&scales) {
             let binding = scope
                 .lookup(name)
@@ -1465,7 +1600,7 @@ G major {
             let is_scale = matches!(binding.body, Expr::Context(_));
             assert!(
                 is_chord != is_scale,
-                "`{name}` body should be a chord or a mode context"
+                "`{name}` body should be a chord or a scale context"
             );
             assert_eq!(is_chord, chords.contains(name), "`{name}` kind");
         }
@@ -1505,7 +1640,7 @@ G major {
             parse_with_prelude("m7 { 1 3 5 }").unwrap().exprs(),
             parse("Chord 1_3b_5_7b { 1 3 5 }").unwrap().exprs()
         );
-        // Scales desugar to mode contexts, like the `Scale` head.
+        // Scales desugar to scale contexts, like the `Scale` head.
         assert_eq!(
             parse_with_prelude("harmonic-minor { 1 2 3 }")
                 .unwrap()
@@ -1537,7 +1672,7 @@ G major {
 
     #[test]
     fn vocabulary_is_prelude_only() {
-        // The base language has no mode or chord tables: vocabulary words
+        // The base language has no scale or chord tables: vocabulary words
         // resolve through the prelude scope, and are unknown words without
         // it. Pitch names remain built-in.
         assert!(parse("dorian 1").is_err());
@@ -1592,9 +1727,9 @@ G major {
     // -- `Scale` / `Chord` heads (Step 2 of functions-plan.md) ----------------
 
     #[test]
-    fn parses_a_scale_head_as_a_mode_context() {
+    fn parses_a_scale_head_as_a_scale_context() {
         // `Scale` desugars at parse time to the same AST as the prelude's
-        // named mode.
+        // named scale.
         let spec = parse("Scale 023579A { 1 3 5 }").unwrap();
         let named = parse_with_prelude("dorian { 1 3 5 }").unwrap();
         assert_eq!(spec.exprs(), named.exprs());
@@ -1614,6 +1749,16 @@ G major {
             mul.exprs(),
             &[chord(vec![n(1, 0), n(3, -1), n(5, 0)], note(1, 0))]
         );
+    }
+
+    #[test]
+    fn parses_negative_chord_specs() {
+        // Chord specs take the same note notation: negative degrees count
+        // down from the root (the raw material for inversions below it,
+        // roadmap.md). The spec is stored as-is; the compiler maps the
+        // degrees to offsets.
+        let mul = parse("Chord 1_-5 1").unwrap();
+        assert_eq!(mul.exprs(), &[chord(vec![n(1, 0), n(-5, 0)], note(1, 0))]);
     }
 
     #[test]
@@ -1654,11 +1799,93 @@ G major {
         );
     }
 
-    fn major(deg: u16) -> Expr {
+    // -- Repetition (`Nx a`, roadmap.md) --------------------------------------
+
+    #[test]
+    fn parses_a_repetition_as_a_sequence_of_copies() {
+        // `3x { 1 2 }` desugars to `{ { 1 2 } { 1 2 } { 1 2 } }`.
+        let once = Expr::Sequence(vec![note(1, 0), note(2, 0)]);
+        let mul = parse("3x { 1 2 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![
+                once.clone(),
+                once.clone(),
+                once.clone()
+            ])]
+        );
+    }
+
+    #[test]
+    fn parses_multi_digit_and_single_repetitions() {
+        // N can be more than one digit.
+        assert_eq!(
+            parse("12x 1").unwrap().exprs(),
+            &[Expr::Sequence(vec![note(1, 0); 12])]
+        );
+        // `1x` wraps one copy; `0x` wraps nothing (an empty sequence).
+        assert_eq!(
+            parse("1x 1").unwrap().exprs(),
+            &[Expr::Sequence(vec![note(1, 0)])]
+        );
+        assert_eq!(parse("0x 1").unwrap().exprs(), &[Expr::Sequence(vec![])]);
+    }
+
+    #[test]
+    fn repetition_wraps_one_expression_like_any_head() {
+        // The wrapped expression is parsed like any head's argument: a head
+        // nests inside a repetition...
+        let mul = parse("2x 1/4 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Sequence(vec![
+                Expr::Context(Context {
+                    pushes: vec![Push::Duration(Duration::new(1, 4))],
+                    inner: Box::new(note(1, 0)),
+                }),
+                Expr::Context(Context {
+                    pushes: vec![Push::Duration(Duration::new(1, 4))],
+                    inner: Box::new(note(1, 0)),
+                }),
+            ])]
+        );
+        // ...and a repetition inside a head.
+        let mul = parse("1/4 2x 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Duration(Duration::new(1, 4))],
+                inner: Box::new(Expr::Sequence(vec![note(1, 0), note(1, 0)])),
+            })]
+        );
+    }
+
+    #[test]
+    fn repetition_desugars_inside_let_bodies() {
+        // `let f a = 3x a` desugars its body at parse time; applying `f`
+        // substitutes the argument into every copy, matching the direct form.
+        assert_eq!(
+            parse("let f a = 3x a\nf { 1 2 }").unwrap().exprs(),
+            parse("3x { 1 2 }").unwrap().exprs()
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_repetition() {
+        // The count is required and lowercase; a bare `x` is no word at all.
+        let err = parse("3x").unwrap_err();
+        assert!(err.contains("`3x` expects an expression"), "{err}");
+        assert!(parse("x 1").is_err());
+        assert!(parse("3xx 1").is_err()); // only one `x`
+        assert!(parse("3X 1").is_err()); // lowercase `x` only
+        assert!(parse("3x4 1").is_err()); // digits only before the `x`
+    }
+
+    fn major(deg: i16) -> Expr {
         chord(major_spec(), note(deg, 0))
     }
 
-    fn minor(deg: u16) -> Expr {
+    fn minor(deg: i16) -> Expr {
         chord(minor_spec(), note(deg, 0))
     }
 
@@ -1684,11 +1911,11 @@ G major {
         })
     }
 
-    fn n(degree: u16, accidental: i8) -> NoteTok {
+    fn n(degree: i16, accidental: i8) -> NoteTok {
         NoteTok { degree, accidental }
     }
 
-    fn note(degree: u16, accidental: i8) -> Expr {
+    fn note(degree: i16, accidental: i8) -> Expr {
         Expr::Literal(Literal::Notes(vec![NoteTok { degree, accidental }]))
     }
 }

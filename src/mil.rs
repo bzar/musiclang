@@ -6,11 +6,12 @@
 pub mod emit;
 pub mod parser;
 
-/// The seven MIL value stacks. Each has a default bottom value that is never
+/// The eight MIL value stacks. Each has a default bottom value that is never
 /// popped (see SPEC.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stack {
-    Mode,
+    Scale,
+    Chord,
     Tonic,
     Octave,
     Duration,
@@ -21,8 +22,9 @@ pub enum Stack {
 
 impl Stack {
     /// All stacks in declaration order; supports `Stack as usize` indexing.
-    pub const ALL: [Stack; 7] = [
-        Stack::Mode,
+    pub const ALL: [Stack; 8] = [
+        Stack::Scale,
+        Stack::Chord,
         Stack::Tonic,
         Stack::Octave,
         Stack::Duration,
@@ -34,7 +36,8 @@ impl Stack {
     /// Stack name as it appears in MIL text.
     pub fn name(self) -> &'static str {
         match self {
-            Stack::Mode => "Mode",
+            Stack::Scale => "Scale",
+            Stack::Chord => "Chord",
             Stack::Tonic => "Tonic",
             Stack::Octave => "Octave",
             Stack::Duration => "Duration",
@@ -47,7 +50,11 @@ impl Stack {
     /// Default (bottom) value of the stack, per SPEC.md.
     pub fn default_value(self) -> Value {
         match self {
-            Stack::Mode => Value::Mode(Mode::default()),
+            Stack::Scale => Value::Scale(Scale::default()),
+            Stack::Chord => Value::Chord(vec![Note {
+                degree: 0,
+                accidental: 0,
+            }]),
             Stack::Tonic => Value::Tonic(0),
             Stack::Octave => Value::Octave(4),
             Stack::Duration => Value::Duration(64),
@@ -58,32 +65,39 @@ impl Stack {
     }
 }
 
-/// A scale mode: the semitone offsets of the scale degrees from the tonic,
-/// stored as hex digit values (`0`–`15`). The default MIL mode is ionian
-/// `024579B`.
+/// A scale: the semitone offsets of the scale degrees from the tonic, stored
+/// as hex digit values (`0`–`B`, i.e. 0–11 semitones). The default MIL scale
+/// is ionian `024579B`.
 ///
-/// The mode length is not required to be 7: note wrapping uses the mode
+/// A scale stays within one octave: digits `C`–`F` (12–15 semitones) would
+/// span the octave and are rejected (roadmap.md). Note wrapping handles the
+/// octaves — degrees past the scale length pick notes from the next octave,
+/// negative degrees from the preceding ones (see [`Scale::note_semitones`]).
+///
+/// The scale length is not required to be 7: note wrapping uses the scale
 /// length (see the DECISION in plan.md), so differently sized scales are
 /// supported.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Mode(Vec<u8>);
+pub struct Scale(Vec<u8>);
 
-impl Mode {
-    /// Create a mode from hex digit values. Returns `None` for an empty mode
-    /// (note math would divide by zero).
-    pub fn new(digits: Vec<u8>) -> Option<Mode> {
-        (!digits.is_empty()).then_some(Mode(digits))
+impl Scale {
+    /// Create a scale from hex digit values. Returns `None` for an empty
+    /// scale (note math would divide by zero) or for a digit of `C`–`F`
+    /// (12–15 semitones): a scale only contains notes `0`–`B` and never
+    /// spans octaves.
+    pub fn new(digits: Vec<u8>) -> Option<Scale> {
+        (!digits.is_empty() && digits.iter().all(|&d| d < 12)).then_some(Scale(digits))
     }
 
-    /// Parse a mode from hex text like `024579B` (digits case-insensitive).
-    pub fn from_hex(text: &str) -> Option<Mode> {
+    /// Parse a scale from hex text like `024579B` (digits case-insensitive).
+    pub fn from_hex(text: &str) -> Option<Scale> {
         text.chars()
             .map(|c| c.to_digit(16).map(|d| d as u8))
             .collect::<Option<Vec<u8>>>()
-            .and_then(Mode::new)
+            .and_then(Scale::new)
     }
 
-    /// The mode's digits as hex digit values.
+    /// The scale's digits as hex digit values.
     pub fn digits(&self) -> &[u8] {
         &self.0
     }
@@ -93,7 +107,7 @@ impl Mode {
         self.0.len()
     }
 
-    /// Whether the mode has no digits. Always false for valid modes.
+    /// Whether the scale has no digits. Always false for valid scales.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -118,13 +132,17 @@ impl Mode {
     /// Compute the semitone number of a note (SPEC.md "Note notation"):
     ///
     /// ```text
-    /// mode[degree % len] + (degree / len) * 12 + accidental + tonic + octave * 12
+    /// scale[degree % len] + (degree / len) * 12 + accidental + tonic + octave * 12
     /// ```
     ///
-    /// `degree` is the 0-based MIL scale index (MUL notes are 1-based) and
-    /// `accidental` the net semitone adjustment (`#` = +1, `b` = -1). Degrees
-    /// wrap over the mode length with octave increments; Euclidean division
-    /// keeps the index in bounds even for negative degrees.
+    /// `degree` is the 0-based MIL scale index (MUL notes are 1-based; a
+    /// positive MUL degree `n` becomes MIL `n - 1`, a negative one passes
+    /// through unchanged) and `accidental` the net semitone adjustment
+    /// (`#` = +1, `b` = -1). Degrees wrap over the scale length with octave
+    /// increments: past the last degree the notes of the next octave are
+    /// picked (`8` in C4 major is C5), negative degrees those of the
+    /// preceding octaves (`-1` in C4 major is B3). Euclidean division keeps
+    /// the index in bounds even for negative degrees.
     ///
     /// The result is semitones above the lowest C, per SPEC (middle C = 48 at
     /// defaults). MIDI output adds 12 so that Octave 4 = middle C = MIDI 60
@@ -138,17 +156,21 @@ impl Mode {
     }
 }
 
-impl Default for Mode {
+impl Default for Scale {
     /// Ionian/major: `024579B`.
-    fn default() -> Mode {
-        Mode(vec![0, 2, 4, 5, 7, 9, 11])
+    fn default() -> Scale {
+        Scale(vec![0, 2, 4, 5, 7, 9, 11])
     }
 }
 
 /// Payload of a `PUSH` statement; one variant per stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
-    Mode(Mode),
+    Scale(Scale),
+    /// Chord tones as 0-based root-relative offsets (see [`Note`]); every
+    /// played note is expanded into these tones when rendered. The default
+    /// is the root alone (`0`): expansion is the identity.
+    Chord(Vec<Note>),
     /// Tonic in semitones (hexadecimal in MIL text).
     Tonic(u8),
     /// Octave number (decimal in MIL text; 4 = middle octave).
@@ -165,9 +187,16 @@ pub enum Value {
 
 impl Value {
     /// Typed accessors; `None` if the value belongs to another stack.
-    pub fn as_mode(&self) -> Option<&Mode> {
+    pub fn as_scale(&self) -> Option<&Scale> {
         match self {
-            Value::Mode(mode) => Some(mode),
+            Value::Scale(scale) => Some(scale),
+            _ => None,
+        }
+    }
+
+    pub fn as_chord(&self) -> Option<&[Note]> {
+        match self {
+            Value::Chord(notes) => Some(notes),
             _ => None,
         }
     }
@@ -215,11 +244,21 @@ impl Value {
     }
 }
 
-/// A single pitch: a 0-based scale degree with a net semitone adjustment
+/// A single pitch: a 0-based scale index with a net semitone adjustment
 /// (`#` = +1, `b` = -1; e.g. `3b` → `{ degree: 3, accidental: -1 }`).
+///
+/// The index is a technical scale index: `0` is the tonic, degrees past the
+/// scale length pick notes from the next octave, and negative degrees pick
+/// notes from the preceding octaves (`-1` is the note before the tonic). MUL
+/// notes are 1-based counts with no zeroth note; the MUL → MIL compiler maps
+/// positive degrees down by one and keeps negative ones.
+///
+/// In a [`PlayEvent::Notes`] the degree is the absolute scale index of the
+/// note; in a [`Value::Chord`] the tones are root-relative *offsets*
+/// (root = `0`) that the MIL → MIDI renderer adds to every played note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Note {
-    /// 0-based scale degree (MUL notes are 1-based; see [`Mode::note_semitones`]).
+    /// 0-based scale index (MUL notes are 1-based; see [`Scale::note_semitones`]).
     pub degree: i16,
     /// Net semitone adjustment (`#` = +1, `b` = -1).
     pub accidental: i8,
@@ -229,6 +268,8 @@ pub struct Note {
 ///
 /// A `PLAY` statement is a time sequence of events, each lasting the current
 /// Duration. In MIL text, `_` joins the notes that sound together (a chord).
+/// The notes are absolute scale indices; the Chord stack expansion happens
+/// at render time (see [`Value::Chord`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayEvent {
     /// One or more notes sounding together (a chord when more than one).
@@ -278,8 +319,15 @@ mod tests {
 
     #[test]
     fn stack_defaults_match_spec() {
-        assert_eq!(Mode::default().to_hex(), "024579B");
-        assert_eq!(Stack::Mode.default_value(), Value::Mode(Mode::default()));
+        assert_eq!(Scale::default().to_hex(), "024579B");
+        assert_eq!(Stack::Scale.default_value(), Value::Scale(Scale::default()));
+        assert_eq!(
+            Stack::Chord.default_value(),
+            Value::Chord(vec![Note {
+                degree: 0,
+                accidental: 0
+            }])
+        );
         assert_eq!(Stack::Tonic.default_value(), Value::Tonic(0));
         assert_eq!(Stack::Octave.default_value(), Value::Octave(4));
         assert_eq!(Stack::Duration.default_value(), Value::Duration(64));
@@ -291,7 +339,8 @@ mod tests {
     #[test]
     fn stack_names() {
         let names = [
-            Stack::Mode,
+            Stack::Scale,
+            Stack::Chord,
             Stack::Tonic,
             Stack::Octave,
             Stack::Duration,
@@ -303,7 +352,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "Mode",
+                "Scale",
+                "Chord",
                 "Tonic",
                 "Octave",
                 "Duration",
@@ -315,67 +365,84 @@ mod tests {
     }
 
     #[test]
-    fn mode_hex_round_trip() {
-        assert_eq!(Mode::from_hex("023579A").unwrap().to_hex(), "023579A");
-        assert_eq!(Mode::from_hex("024579b").unwrap(), Mode::default());
-        assert!(Mode::from_hex("").is_none());
-        assert!(Mode::from_hex("0G4").is_none());
-        assert!(Mode::new(vec![]).is_none());
+    fn scale_hex_round_trip() {
+        assert_eq!(Scale::from_hex("023579A").unwrap().to_hex(), "023579A");
+        assert_eq!(Scale::from_hex("024579b").unwrap(), Scale::default());
+        assert!(Scale::from_hex("").is_none());
+        assert!(Scale::from_hex("0G4").is_none());
+        assert!(Scale::new(vec![]).is_none());
+    }
+
+    #[test]
+    fn scales_only_contain_notes_0_to_b() {
+        // A scale stays within one octave: digits C–F (12–15 semitones)
+        // would span the octave and are rejected (roadmap.md). The
+        // 12-digit chromatic scale is the widest valid scale.
+        assert!(Scale::from_hex("0123456789AB").is_some());
+        assert!(Scale::from_hex("0123456789ABCDEF").is_none());
+        assert!(Scale::from_hex("0C").is_none());
+        assert!(Scale::from_hex("0C4").is_none());
+        assert!(Scale::new(vec![0, 11]).is_some());
+        assert!(Scale::new(vec![12]).is_none());
+        assert!(Scale::new(vec![0, 15]).is_none());
     }
 
     #[test]
     fn semitones_default_context() {
         // `1 3 5` in the default context: C, E, G.
-        let mode = Mode::default();
-        assert_eq!(mode.note_semitones(0, 0, 0, 4), 48);
-        assert_eq!(mode.note_semitones(2, 0, 0, 4), 52);
-        assert_eq!(mode.note_semitones(4, 0, 0, 4), 55);
+        let scale = Scale::default();
+        assert_eq!(scale.note_semitones(0, 0, 0, 4), 48);
+        assert_eq!(scale.note_semitones(2, 0, 0, 4), 52);
+        assert_eq!(scale.note_semitones(4, 0, 0, 4), 55);
     }
 
     #[test]
     fn semitones_accidentals_and_tonic() {
-        let mode = Mode::default();
+        let scale = Scale::default();
         // `3b` → degree 2, accidental -1.
-        assert_eq!(mode.note_semitones(2, -1, 0, 4), 51);
+        assert_eq!(scale.note_semitones(2, -1, 0, 4), 51);
         // G major (tonic 7): `1 3 5` → G, B, D.
-        assert_eq!(mode.note_semitones(0, 0, 7, 4), 55);
-        assert_eq!(mode.note_semitones(2, 0, 7, 4), 59);
-        assert_eq!(mode.note_semitones(4, 0, 7, 4), 62);
+        assert_eq!(scale.note_semitones(0, 0, 7, 4), 55);
+        assert_eq!(scale.note_semitones(2, 0, 7, 4), 59);
+        assert_eq!(scale.note_semitones(4, 0, 7, 4), 62);
     }
 
     #[test]
-    fn semitones_wrap_by_mode_length() {
-        // Degrees past one mode length wrap with octave increments.
-        let mode = Mode::default();
-        assert_eq!(mode.note_semitones(7, 0, 0, 4), 60);
-        assert_eq!(mode.note_semitones(9, 0, 0, 4), 64);
-        assert_eq!(mode.note_semitones(10, 0, 0, 4), 65);
+    fn semitones_wrap_by_scale_length() {
+        // Degrees past one scale length wrap with octave increments.
+        let scale = Scale::default();
+        assert_eq!(scale.note_semitones(7, 0, 0, 4), 60);
+        assert_eq!(scale.note_semitones(9, 0, 0, 4), 64);
+        assert_eq!(scale.note_semitones(10, 0, 0, 4), 65);
 
-        // A 3-digit mode wraps with its own length, not 7.
-        let mode = Mode::from_hex("047").unwrap();
-        assert_eq!(mode.note_semitones(0, 0, 0, 4), 48);
-        assert_eq!(mode.note_semitones(3, 0, 0, 4), 60);
-        assert_eq!(mode.note_semitones(4, 0, 0, 4), 64);
-        assert_eq!(mode.note_semitones(7, 0, 0, 4), 76);
+        // A 3-digit scale wraps with its own length, not 7.
+        let scale = Scale::from_hex("047").unwrap();
+        assert_eq!(scale.note_semitones(0, 0, 0, 4), 48);
+        assert_eq!(scale.note_semitones(3, 0, 0, 4), 60);
+        assert_eq!(scale.note_semitones(4, 0, 0, 4), 64);
+        assert_eq!(scale.note_semitones(7, 0, 0, 4), 76);
     }
 
     #[test]
     fn semitones_m7_chord_degrees() {
         // M7 example degrees: 0_2_4_6 3_5_7_9 4_6_8_10 0_2_4_6 (defaults).
-        let mode = Mode::default();
-        assert_eq!(mode.note_semitones(6, 0, 0, 4), 59);
-        assert_eq!(mode.note_semitones(7, 0, 0, 4), 60);
-        assert_eq!(mode.note_semitones(9, 0, 0, 4), 64);
-        assert_eq!(mode.note_semitones(10, 0, 0, 4), 65);
+        let scale = Scale::default();
+        assert_eq!(scale.note_semitones(6, 0, 0, 4), 59);
+        assert_eq!(scale.note_semitones(7, 0, 0, 4), 60);
+        assert_eq!(scale.note_semitones(9, 0, 0, 4), 64);
+        assert_eq!(scale.note_semitones(10, 0, 0, 4), 65);
     }
 
     #[test]
     fn semitones_never_index_out_of_bounds() {
-        let mode = Mode::default();
-        // Euclidean wrapping keeps negative degrees in bounds.
-        assert_eq!(mode.note_semitones(-1, 0, 0, 4), 47);
+        let scale = Scale::default();
+        // Euclidean wrapping keeps negative degrees in bounds: -1 is the
+        // note before the tonic (B3), -3 the note before that but one
+        // (G3) — notes of the preceding octave.
+        assert_eq!(scale.note_semitones(-1, 0, 0, 4), 47);
+        assert_eq!(scale.note_semitones(-3, 0, 0, 4), 43);
         // Pathological flats may go negative; the caller decides what to do.
-        assert_eq!(mode.note_semitones(0, -2, 0, 4), 46);
+        assert_eq!(scale.note_semitones(0, -2, 0, 4), 46);
     }
 
     #[test]

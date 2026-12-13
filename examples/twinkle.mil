@@ -1,4 +1,4 @@
-PUSH Mode 024579B
+PUSH Scale 024579B
 PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
@@ -11,4 +11,4 @@ POP Duration
 POP Tempo
 POP Octave
 POP Tonic
-POP Mode
+POP Scale

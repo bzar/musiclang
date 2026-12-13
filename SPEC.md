@@ -9,8 +9,10 @@ The MIL intermediate language is a sequence of statements that manipulate a set 
 Each stack has a default bottom value that is never popped.
 
 The value stacks and their defaults are:
-- Mode = 024579B
+- Scale = 024579B
   - Hexadecimal representation for the major (ionian) scale, each note represented as semitones from tonic
+- Chord = 0
+  - Chord tones as 0-based root-relative offsets, in the same notation as `_` chords in a PLAY; the root alone is the default, so chord expansion is the identity until a chord is pushed
 - Tonic = 0
   - Hexadecimal representation for C
 - Octave = 4
@@ -25,7 +27,7 @@ In addition each Track has a current position.
 
 The `PUSH <stack> <value>` and `POP <stack>` statement push/pop values to/from each stack.
 
-The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specificed track. See "Note notation" for specifics.
+The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specificed track, each note expanded into the chord on top of the Chord stack. See "Note notation" for specifics.
 
 Track positions can be synced with `SYNC <target 1> <target 2> [target 3] [target 4] ...`. The maximum position of the target tracks is assigned to each of them.
 
@@ -44,7 +46,7 @@ dorian F5 tempo 60 1/4 {
 This would compile into MIL:
 
 ```
-PUSH Mode 023579A
+PUSH Scale 023579A
 PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
@@ -57,7 +59,7 @@ POP Duration
 POP Tempo
 POP Octave
 POP Tonic
-POP Mode  
+POP Scale  
 ```
 
 Most expressions in MUL take an expression as their final argument to wrap their effects around.
@@ -65,9 +67,9 @@ Most expressions in MUL take an expression as their final argument to wrap their
 For example the expression `dorian EXPR` compiles into
 
 ```
-PUSH Mode 023579A
+PUSH Scale 023579A
 <whatever EXPR compiles into>
-POP Mode
+POP Scale
 ```
 
 Curly braces can be used to express a sequence of expressions as a single expression.
@@ -80,9 +82,9 @@ G major {
 
 ```MIL
 PUSH Tonic 7
-PUSH Mode 024579B
+PUSH Scale 024579B
 PLAY 0 2 4
-POP Mode
+POP Scale
 POP Tonic
 ```
 
@@ -118,20 +120,44 @@ For simple notes `_` is used to express multiple played together as a chord. Thi
 PLAY 0_2_4
 ```
 
-This is used by chord expressions, like `M7` for a major 7th chord:
+Chord expressions, like `M7` for a major 7th chord, push their spec onto the Chord stack around the wrapped expression: every played note inside the chord is expanded into the chord's tones when the MIL is rendered to MIDI.
 
 ```MUL
 M7 { 1 4 5 1 }
 ```
 
 ```MIL
-PLAY 0_2_4_6 3_5_7_9 4_6_8_10 0_2_4_6
+PUSH Chord 0_2_4_6
+PLAY 0 3 4 0
+POP Chord
 ```
+
+### Repetition
+
+A repetition head `Nx` — one or more decimal digits followed by `x` — wraps an expression and desugars at parse time into a sequence of N copies of it:
+
+```MUL
+3x { 1 2 }
+```
+
+```MUL
+{ { 1 2 } { 1 2 } { 1 2 } }
+```
+
+```MIL
+PLAY 0 1
+PLAY 0 1
+PLAY 0 1
+```
+
+N can be more than one digit (`12x`), and `0x` wraps nothing (an empty sequence). Like every head, `Nx` takes exactly one expression as its argument, so `3x 1 3` means `3x` applied to `1`, with `3` a following sibling.
 
 ### Note notation
 Notes in MUL are expressed as 1-based indices, so 1 is the first note of the scale in context. For example, a MUL program `1 3 5` would play C, E and G (due to default values for the context stacks). In MIL these are converted into 0-based indices to ease evaluating them into notes.
 
-Generally to turn a MUL note index (ex. 3) into a real note, subtract one to turn it into a MIL scale index (3-1=2), use that to select the note index from Scale (for ionian scale, 5), add the Tonic (for C, 5+0=5), then add Octave * 12 (4th octave, so 5+4*12=53) to get the number of semitones above the lowest C.
+MUL counts from 1: there is no note 0 (`0` is a parse error). Notes exceeding the scale length pick scale notes from the next octave: in C4 major, note `8` is C5 (the tonic an octave up) and note `15` is C6. Negative note numbers pick scale notes from the preceding octaves: in C4 major, note `-1` is B3 (the note before the tonic) and note `-3` is G3. A major scale spans one octave as `1`–`7`; the preceding octave spans `-7`–`-1` (reading down from `-1`).
+
+Generally to turn a MUL note index (ex. 3) into a real note, subtract one to turn it into a MIL scale index (3-1=2) — positive MUL degrees shift down by one, negative degrees pass through unchanged (MUL `-1` is MIL `-1`, both counting down from the tonic) — use that to select the note index from Scale (for ionian scale, 5; the index wraps over the scale length, +1 octave per full length and -1 octave per length below zero), add the Tonic (for C, 5+0=5), then add Octave * 12 (4th octave, so 5+4*12=53) to get the number of semitones above the lowest C.
 
 Notes can be modified by a set number of semitones using `#` and `b` after the index, like `3b`. This allows expressing things like minor chords such as `1 3b 5`. The notation exists in both MUL and MIL and results in adding or subtracting semitones after applying the scale (but before adding the Tonic).
 
@@ -149,22 +175,24 @@ Chords can even be expressed with `I`–`VII` for major chords and `i`–`vii` f
 
 Two general primitives express every scale and chord; the vocabulary above is sugar over them.
 
-`Scale <hex> <expr>` pushes a mode around the wrapped expression, like a mode name does. `<hex>` lists the scale's semitone offsets from the tonic as hexadecimal digits, one digit per note — any length works (7 for the diatonic modes, 5 for pentatonics, 16 for chromatic). `Scale 023579A { 1 3 5 }` is exactly what the prelude's `dorian` expands to:
+`Scale <hex> <expr>` pushes a scale around the wrapped expression, like a scale name does. `<hex>` lists the scale's semitone offsets from the tonic as hexadecimal digits, one digit per note — any length works (7 for the diatonic scales, 5 for pentatonics, 12 for chromatic). Digits are `0`–`B` (0–11 semitones): a scale only contains notes within one octave and never spans it — the note math wraps degrees over the scale length into the next and preceding octaves instead. `Scale 023579A { 1 3 5 }` is exactly what the prelude's `dorian` expands to:
 
 ```MIL
-PUSH Mode 023579A
+PUSH Scale 023579A
 PLAY 0 2 4
-POP Mode
+POP Scale
 ```
 
-`Chord <spec> <expr>` expands every note of the wrapped expression into a chord. `<spec>` is a `_`-joined note list relative to the root, in the same notation as `_` chords (1-based degrees with `#`/`b` accidentals):
+`Chord <spec> <expr>` pushes the chord's tones onto the Chord stack around the wrapped expression, so every played note inside is expanded into the chord when the MIL is rendered to MIDI. `<spec>` is a `_`-joined note list relative to the root, in the same notation as `_` chords (1-based degrees with `#`/`b` accidentals; degrees may be negative, counting down from the root):
 
 ```MUL
 Chord 1_3b_5_7b { 1 4 5 1 }
 ```
 
 ```MIL
-PLAY 0_2b_4_6b 3_5b_7_9b 4_6b_8_10b 0_2b_4_6b
+PUSH Chord 0_2b_4_6b
+PLAY 0 3 4 0
+POP Chord
 ```
 
 ### `let` definitions
@@ -194,7 +222,7 @@ Every MUL file compiled by `mlc` is parsed against a built-in prelude (`src/mul/
 
 The parameter `a` supplies the chord root or the scale context — a single note or degree (`m7 1`), or a sequence whose every note becomes a root (`m7 { 1 4 5 1 }`). A bare `m7` with no argument is an error.
 
-The base language has no mode or chord tables: `dorian`, `M7` and `I` are prelude definitions over the `Scale`/`Chord` primitives and compile to identical MIL.
+The base language has no scale or chord tables: `dorian`, `M7` and `I` are prelude definitions over the `Scale`/`Chord` primitives and compile to identical MIL.
 
 ## Examples
 

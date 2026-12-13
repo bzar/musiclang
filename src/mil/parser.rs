@@ -6,25 +6,32 @@
 //! program    := statement*
 //! statement  := "PUSH" ws stack value | "POP" ws stack
 //!             | "PLAY" ws play_event+ | "SYNC" ws track+
-//! value      := Mode: hexdigits | Tonic: hexnumber | other stacks: decimal
-//! play_event := "-" | note ("_" note)*
-//! note       := decimal ("#" | "b")*
+//! value      := Scale: hexdigits | Tonic: hexnumber | Chord: note ("_" note)*
+//!             | other stacks: decimal
+//! play_event := pause | note ("_" note)*
+//! pause      := "-" not followed by a digit
+//! note       := ["-"] decimal ("#" | "b")*
 //! ```
 //!
-//! Mode and Tonic values are hexadecimal in MIL text (see SPEC.md); the other
-//! stacks take decimal values.
+//! Scale and Tonic values are hexadecimal in MIL text (see SPEC.md); the
+//! other stacks take decimal values, except Chord, which takes a `_`-joined
+//! note list (0-based root-relative offsets, the same notation as `_` chords
+//! in a `PLAY`). Note degrees are signed scale indices: `0` is the tonic
+//! (and the chord root), and negative indices pick notes from the preceding
+//! octaves (`-1` is the note before the tonic). Scale digits are `0`–`B`: a
+//! scale stays within one octave.
 
 use nom::{
     IResult, Parser,
     branch::alt,
     bytes::complete::{tag, take_while1},
     character::complete::multispace1,
-    combinator::{map_res, value},
+    combinator::{map_res, not, opt, peek, value},
     multi::{many0, separated_list1},
-    sequence::preceded,
+    sequence::{preceded, terminated},
 };
 
-use super::{Mil, Mode, Note, PlayEvent, Stack, Statement, Value};
+use super::{Mil, Note, PlayEvent, Scale, Stack, Statement, Value};
 
 /// Parse MIL text into a [`Mil`] program.
 pub fn parse(text: &str) -> Result<Mil, String> {
@@ -109,7 +116,8 @@ fn sync(input: &str) -> IResult<&str, Statement> {
 
 fn stack_name(input: &str) -> IResult<&str, Stack> {
     alt((
-        value(Stack::Mode, tag("Mode")),
+        value(Stack::Scale, tag("Scale")),
+        value(Stack::Chord, tag("Chord")),
         value(Stack::Tonic, tag("Tonic")),
         value(Stack::Octave, tag("Octave")),
         value(Stack::Duration, tag("Duration")),
@@ -120,11 +128,15 @@ fn stack_name(input: &str) -> IResult<&str, Stack> {
     .parse(input)
 }
 
-/// Value parser for a given stack. Mode and Tonic are hexadecimal in MIL
-/// text; the other stacks take decimal values.
+/// Value parser for a given stack. Scale and Tonic are hexadecimal in MIL
+/// text; Chord takes a `_`-joined note list; the other stacks take decimal
+/// values.
 fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
     move |input: &str| match stack {
-        Stack::Mode => map_res(hex_digits, mode_value).parse(input),
+        Stack::Scale => map_res(hex_digits, scale_value).parse(input),
+        Stack::Chord => separated_list1(tag("_"), note)
+            .map(Value::Chord)
+            .parse(input),
         Stack::Tonic => map_res(hex_digits, hex_tonic_value).parse(input),
         Stack::Octave => map_res(decimal, dec::<u8>).map(Value::Octave).parse(input),
         Stack::Duration => map_res(decimal, dec::<u16>)
@@ -140,14 +152,24 @@ fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
 
 fn play_event(input: &str) -> IResult<&str, PlayEvent> {
     alt((
-        nom::combinator::map(tag("-"), |_| PlayEvent::Pause),
+        nom::combinator::map(pause, |_| PlayEvent::Pause),
         nom::combinator::map(separated_list1(tag("_"), note), PlayEvent::Notes),
     ))
     .parse(input)
 }
 
+/// A pause: a `-` not followed by a digit. A `-` before digits starts a
+/// negative note degree (`-1` is the note before the tonic), so `PLAY - 1`
+/// is a pause and a note while `PLAY -1` is the single negative degree.
+fn pause(input: &str) -> IResult<&str, &str> {
+    terminated(tag("-"), not(peek(decimal))).parse(input)
+}
+
+/// A MIL note: an optional `-` (a degree below the tonic, wrapping into the
+/// preceding octaves), a decimal scale index, then `#`/`b` adjustments.
 fn note(input: &str) -> IResult<&str, Note> {
-    let (input, degree) = map_res(decimal, dec::<i16>).parse(input)?;
+    let (input, negative) = opt(tag("-")).parse(input)?;
+    let (input, degree) = map_res(decimal, signed_i16(negative.is_some())).parse(input)?;
     let (input, adjustments) =
         many0(alt((value(1i8, tag("#")), value(-1i8, tag("b"))))).parse(input)?;
     Ok((
@@ -157,6 +179,18 @@ fn note(input: &str) -> IResult<&str, Note> {
             accidental: adjustments.iter().sum(),
         },
     ))
+}
+
+/// Parse decimal digits as an `i16`, negated when the note carried `-`. The
+/// magnitude parses as `i32` first so that `-32768` (i16::MIN) is in range.
+fn signed_i16(negative: bool) -> impl Fn(&str) -> Result<i16, String> {
+    move |text: &str| {
+        let magnitude: i32 = text
+            .parse()
+            .map_err(|e: std::num::ParseIntError| e.to_string())?;
+        let signed = if negative { -magnitude } else { magnitude };
+        i16::try_from(signed).map_err(|e: std::num::TryFromIntError| e.to_string())
+    }
 }
 
 fn decimal(input: &str) -> IResult<&str, &str> {
@@ -174,10 +208,10 @@ where
     text.parse::<T>().map_err(|e| e.to_string())
 }
 
-fn mode_value(text: &str) -> Result<Value, String> {
-    Mode::from_hex(text)
-        .map(Value::Mode)
-        .ok_or_else(|| "mode must have at least one digit".to_string())
+fn scale_value(text: &str) -> Result<Value, String> {
+    Scale::from_hex(text).map(Value::Scale).ok_or_else(|| {
+        "scale must have at least one digit, each 0-B (a scale stays within one octave)".to_string()
+    })
 }
 
 fn hex_tonic_value(text: &str) -> Result<Value, String> {
@@ -210,7 +244,7 @@ mod tests {
     }
 
     const DORIAN_MIL: &str = "\
-PUSH Mode 023579A
+PUSH Scale 023579A
 PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
@@ -223,14 +257,14 @@ POP Duration
 POP Tempo
 POP Octave
 POP Tonic
-POP Mode
+POP Scale
 ";
 
     const G_MAJOR_MIL: &str = "\
 PUSH Tonic 7
-PUSH Mode 024579B
+PUSH Scale 024579B
 PLAY 0 2 4
-POP Mode
+POP Scale
 POP Tonic
 ";
 
@@ -256,7 +290,10 @@ SYNC 0 1 2 3
         assert_eq!(
             mil.statements(),
             &[
-                Statement::Push(Stack::Mode, Value::Mode(Mode::from_hex("023579A").unwrap())),
+                Statement::Push(
+                    Stack::Scale,
+                    Value::Scale(Scale::from_hex("023579A").unwrap())
+                ),
                 Statement::Push(Stack::Tonic, Value::Tonic(5)),
                 Statement::Push(Stack::Octave, Value::Octave(5)),
                 Statement::Push(Stack::Tempo, Value::Tempo(60)),
@@ -282,7 +319,7 @@ SYNC 0 1 2 3
                 Statement::Pop(Stack::Tempo),
                 Statement::Pop(Stack::Octave),
                 Statement::Pop(Stack::Tonic),
-                Statement::Pop(Stack::Mode),
+                Statement::Pop(Stack::Scale),
             ]
         );
     }
@@ -294,9 +331,9 @@ SYNC 0 1 2 3
             mil.statements(),
             &[
                 Statement::Push(Stack::Tonic, Value::Tonic(7)),
-                Statement::Push(Stack::Mode, Value::Mode(Mode::default())),
+                Statement::Push(Stack::Scale, Value::Scale(Scale::default())),
                 Statement::Play(vec![note(0), note(2), note(4)]),
-                Statement::Pop(Stack::Mode),
+                Statement::Pop(Stack::Scale),
                 Statement::Pop(Stack::Tonic),
             ]
         );
@@ -365,16 +402,121 @@ SYNC 0 1 2 3
     }
 
     #[test]
-    fn parses_tonic_and_mode_as_hex() {
-        let mil = parse("PUSH Tonic A\nPUSH Tonic B\nPUSH Mode 023579a\n").unwrap();
+    fn parses_negative_degrees() {
+        // MIL indices are signed: 0 is the tonic, -1 the note before it
+        // (wrapping into the preceding octave), -3 two further down.
+        let mil = parse("PLAY -1 0 -3_1\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Play(vec![note(-1), note(0), chord(&[-3, 1]),])]
+        );
+        // i16::MIN round-trips through the magnitude-first parse.
+        let mil = parse("PLAY -32768\n").unwrap();
+        assert_eq!(mil.statements(), &[Statement::Play(vec![note(i16::MIN)])]);
+        assert!(parse("PLAY -32769\n").is_err()); // below i16::MIN
+    }
+
+    #[test]
+    fn pause_is_a_lone_dash() {
+        // `-` not followed by a digit is a pause; `-1` is a negative degree.
+        let mil = parse("PLAY - 1\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Play(vec![PlayEvent::Pause, note(1)])]
+        );
+        let mil = parse("PLAY -1\n").unwrap();
+        assert_eq!(mil.statements(), &[Statement::Play(vec![note(-1)])]);
+    }
+
+    #[test]
+    fn negative_degrees_round_trip() {
+        let text = "PLAY -1 -3_0 -1b\n";
+        let mil = parse(text).unwrap();
+        let emitted = crate::mil::emit::emit(&mil);
+        assert_eq!(emitted, text, "emit(parse(text)) != text");
+        assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
+    }
+
+    #[test]
+    fn rejects_scales_that_span_octaves() {
+        // Scale digits are 0-B: C-F (12-15 semitones) would span the octave.
+        assert!(parse("PUSH Scale 0123456789AB\n").is_ok());
+        assert!(parse("PUSH Scale 0123456789ABCDEF\n").is_err());
+        assert!(parse("PUSH Scale 0C4\n").is_err());
+        assert!(parse("PUSH Scale 0C\n").is_err());
+        assert!(parse("PUSH Scale F\n").is_err());
+    }
+
+    #[test]
+    fn parses_tonic_and_scale_as_hex() {
+        let mil = parse("PUSH Tonic A\nPUSH Tonic B\nPUSH Scale 023579a\n").unwrap();
         assert_eq!(
             mil.statements(),
             &[
                 Statement::Push(Stack::Tonic, Value::Tonic(10)),
                 Statement::Push(Stack::Tonic, Value::Tonic(11)),
-                Statement::Push(Stack::Mode, Value::Mode(Mode::from_hex("023579A").unwrap())),
+                Statement::Push(
+                    Stack::Scale,
+                    Value::Scale(Scale::from_hex("023579A").unwrap())
+                ),
             ]
         );
+    }
+
+    #[test]
+    fn parses_chord_values() {
+        // A Chord value is a `_`-joined note list: 0-based root-relative
+        // offsets in the same notation as `_` chords in a PLAY.
+        let mil = parse("PUSH Chord 0_2b_4\nPOP Chord\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[
+                Statement::Push(
+                    Stack::Chord,
+                    Value::Chord(vec![note_tone(0, 0), note_tone(2, -1), note_tone(4, 0)])
+                ),
+                Statement::Pop(Stack::Chord),
+            ]
+        );
+        // The root alone (`0`): the identity chord.
+        let mil = parse("PUSH Chord 0\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Push(
+                Stack::Chord,
+                Value::Chord(vec![note_tone(0, 0)])
+            )]
+        );
+        // Negative tones count down from the root and pass through.
+        let mil = parse("PUSH Chord -3_-1_0\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Push(
+                Stack::Chord,
+                Value::Chord(vec![note_tone(-3, 0), note_tone(-1, 0), note_tone(0, 0)])
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_chord_values() {
+        // A chord needs at least one tone, and a bare `-` is no note.
+        assert!(parse("PUSH Chord\n").is_err());
+        assert!(parse("PUSH Chord 1_b\n").is_err());
+        assert!(parse("PUSH Chord 0__2\n").is_err());
+    }
+
+    #[test]
+    fn chord_values_round_trip() {
+        let text = "PUSH Chord 0_2b_4#\nPLAY 0_2\nPOP Chord\n";
+        let mil = parse(text).unwrap();
+        let emitted = crate::mil::emit::emit(&mil);
+        assert_eq!(emitted, text, "emit(parse(text)) != text");
+        assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
+    }
+
+    fn note_tone(degree: i16, accidental: i8) -> Note {
+        Note { degree, accidental }
     }
 
     #[test]

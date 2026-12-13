@@ -165,10 +165,12 @@ fn prelude_names_compile_end_to_end() {
     assert_eq!(
         run.stdout_str(),
         "\
-PLAY 0_2b_4_6b 2_4b_6_8b 4_6b_8_10b
-PUSH Mode 023578B
+PUSH Chord 0_2b_4_6b
+PLAY 0 2 4
+POP Chord
+PUSH Scale 023578B
 PLAY 0 1 2
-POP Mode
+POP Scale
 "
     );
 }
@@ -190,6 +192,75 @@ fn redefining_a_prelude_name_is_an_error() {
         run.stderr.contains("already defined"),
         "stderr: {}",
         run.stderr
+    );
+}
+
+// -- Repetition (roadmap.md) ---------------------------------------------------
+
+#[test]
+fn repetition_compiles_end_to_end() {
+    // `3x { 1 2 }` desugars to `{ { 1 2 } { 1 2 } { 1 2 } }`.
+    let mil = run(&["--to-mil"], b"3x { 1 2 }\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PLAY 0 1
+PLAY 0 1
+PLAY 0 1
+"
+    );
+    // And it survives the MIDI path.
+    let midi = run(&["-o", "-"], b"3x { 1 2 }\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+}
+
+// -- Wrapping and negative degrees (roadmap.md) --------------------------------
+
+#[test]
+fn wrapping_and_negative_notes_compile_end_to_end() {
+    // Degrees wrap over the scale length into the next octave (8 is the
+    // tonic an octave up, 15 two octaves up); negative degrees count down
+    // from the tonic (-1 is the note before it) and pass through to MIL
+    // unchanged.
+    let mil = run(&["--to-mil"], b"C4 { 8 15 -1 -3 }\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Tonic 0
+PUSH Octave 4
+PLAY 7 14 -1 -3
+POP Octave
+POP Tonic
+"
+    );
+    // And they survive the MIDI path.
+    let midi = run(&["-o", "-"], b"C4 { 8 -1 1_3_5 }\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+}
+
+#[test]
+fn scales_spanning_octaves_are_rejected() {
+    // Scale digits are 0-B: a scale stays within one octave.
+    let ok = run(&["--to-mil"], b"Scale 0123456789AB 1\nchromatic 1\n");
+    assert!(ok.success, "stderr: {}", ok.stderr);
+    let bad = run(&["--to-mil"], b"Scale 0123456789ABCDEF 1\n");
+    assert!(!bad.success);
+    assert!(
+        bad.stderr.contains("invalid hex scale spec"),
+        "stderr: {}",
+        bad.stderr
+    );
+    // The zeroth note does not exist in MUL.
+    let zero = run(&["--to-mil"], b"0\n");
+    assert!(!zero.success);
+    assert!(
+        zero.stderr.contains("does not exist"),
+        "stderr: {}",
+        zero.stderr
     );
 }
 
