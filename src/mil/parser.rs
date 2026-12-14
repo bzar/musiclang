@@ -6,20 +6,21 @@
 //! program    := statement*
 //! statement  := "PUSH" ws stack value | "POP" ws stack
 //!             | "PLAY" ws play_event+ | "SYNC" ws track+
-//! value      := Scale: hexdigits | Tonic: hexnumber | Chord: note ("_" note)*
+//! value      := Scale: hexdigits | Tonic: hexnumber | Chord: tone ("_" tone)*
 //!             | Inversion: ["-"] decimal | other stacks: decimal
 //! play_event := pause | note ("_" note)*
 //! pause      := "-" not followed by a digit
 //! note       := ["-"] decimal ("#" | "b")*
+//! tone       := ["-"] decimal
 //! ```
 //!
 //! Scale and Tonic values are hexadecimal in MIL text (see SPEC.md); the
 //! other stacks take decimal values, except Chord, which takes a `_`-joined
-//! note list (0-based root-relative offsets, the same notation as `_` chords
-//! in a `PLAY`). Note degrees are signed scale indices: `0` is the tonic
-//! (and the chord root), and negative indices pick notes from the preceding
-//! octaves (`-1` is the note before the tonic). Scale digits are `0`–`B`: a
-//! scale stays within one octave.
+//! list of root-relative semitone offsets (signed decimals: `0` is the root,
+//! `0_4_7` a major triad). Note degrees are signed scale indices: `0` is the
+//! tonic, and negative indices pick notes from the preceding octaves (`-1`
+//! is the note before the tonic). Scale digits are `0`–`B`: a scale stays
+//! within one octave.
 
 use nom::{
     IResult, Parser,
@@ -130,12 +131,12 @@ fn stack_name(input: &str) -> IResult<&str, Stack> {
 }
 
 /// Value parser for a given stack. Scale and Tonic are hexadecimal in MIL
-/// text; Chord takes a `_`-joined note list; Inversion takes a signed decimal
-/// count; the other stacks take decimal values.
+/// text; Chord takes a `_`-joined list of signed semitone offsets; Inversion
+/// takes a signed decimal count; the other stacks take decimal values.
 fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
     move |input: &str| match stack {
         Stack::Scale => map_res(hex_digits, scale_value).parse(input),
-        Stack::Chord => separated_list1(tag("_"), note)
+        Stack::Chord => separated_list1(tag("_"), chord_tone)
             .map(Value::Chord)
             .parse(input),
         Stack::Inversion => inversion_value.parse(input),
@@ -157,18 +158,21 @@ fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
 fn inversion_value(input: &str) -> IResult<&str, Value> {
     let (input, negative) = opt(tag("-")).parse(input)?;
     let (input, inversion) = map_res(decimal, move |text: &str| {
-        let magnitude: i32 = text
-            .parse()
-            .map_err(|e: std::num::ParseIntError| e.to_string())?;
-        let signed = if negative.is_some() {
-            -magnitude
-        } else {
-            magnitude
-        };
-        i16::try_from(signed).map_err(|e: std::num::TryFromIntError| e.to_string())
+        signed_i16(negative.is_some())(text)
     })
     .parse(input)?;
     Ok((input, Value::Inversion(inversion)))
+}
+
+/// One Chord tone: a root-relative semitone offset — an optional `-` (a tone
+/// below the root) and decimal digits, parsed as an `i16`. No accidentals:
+/// semitone offsets are exact.
+fn chord_tone(input: &str) -> IResult<&str, i16> {
+    let (input, negative) = opt(tag("-")).parse(input)?;
+    map_res(decimal, move |text: &str| {
+        signed_i16(negative.is_some())(text)
+    })
+    .parse(input)
 }
 
 fn play_event(input: &str) -> IResult<&str, PlayEvent> {
@@ -486,16 +490,13 @@ SYNC 0 1 2 3
 
     #[test]
     fn parses_chord_values() {
-        // A Chord value is a `_`-joined note list: 0-based root-relative
-        // offsets in the same notation as `_` chords in a PLAY.
-        let mil = parse("PUSH Chord 0_2b_4\nPOP Chord\n").unwrap();
+        // A Chord value is a `_`-joined list of root-relative semitone
+        // offsets: signed decimals, exact (no accidentals).
+        let mil = parse("PUSH Chord 0_3_7\nPOP Chord\n").unwrap();
         assert_eq!(
             mil.statements(),
             &[
-                Statement::Push(
-                    Stack::Chord,
-                    Value::Chord(vec![note_tone(0, 0), note_tone(2, -1), note_tone(4, 0)])
-                ),
+                Statement::Push(Stack::Chord, Value::Chord(vec![0, 3, 7])),
                 Statement::Pop(Stack::Chord),
             ]
         );
@@ -503,19 +504,13 @@ SYNC 0 1 2 3
         let mil = parse("PUSH Chord 0\n").unwrap();
         assert_eq!(
             mil.statements(),
-            &[Statement::Push(
-                Stack::Chord,
-                Value::Chord(vec![note_tone(0, 0)])
-            )]
+            &[Statement::Push(Stack::Chord, Value::Chord(vec![0]))]
         );
-        // Negative tones count down from the root and pass through.
+        // Negative tones sit below the root and pass through.
         let mil = parse("PUSH Chord -3_-1_0\n").unwrap();
         assert_eq!(
             mil.statements(),
-            &[Statement::Push(
-                Stack::Chord,
-                Value::Chord(vec![note_tone(-3, 0), note_tone(-1, 0), note_tone(0, 0)])
-            )]
+            &[Statement::Push(Stack::Chord, Value::Chord(vec![-3, -1, 0]))]
         );
     }
 
@@ -551,23 +546,22 @@ SYNC 0 1 2 3
 
     #[test]
     fn rejects_malformed_chord_values() {
-        // A chord needs at least one tone, and a bare `-` is no note.
+        // A chord needs at least one tone, a bare `-` is no tone, and
+        // accidentals are no longer part of the (exact) semitone notation.
         assert!(parse("PUSH Chord\n").is_err());
         assert!(parse("PUSH Chord 1_b\n").is_err());
         assert!(parse("PUSH Chord 0__2\n").is_err());
+        assert!(parse("PUSH Chord 0_2b_4\n").is_err());
+        assert!(parse("PUSH Chord 32768\n").is_err()); // i16 range
     }
 
     #[test]
     fn chord_values_round_trip() {
-        let text = "PUSH Chord 0_2b_4#\nPLAY 0_2\nPOP Chord\n";
+        let text = "PUSH Chord 0_4_7\nPLAY 0_2\nPOP Chord\n";
         let mil = parse(text).unwrap();
         let emitted = crate::mil::emit::emit(&mil);
         assert_eq!(emitted, text, "emit(parse(text)) != text");
         assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
-    }
-
-    fn note_tone(degree: i16, accidental: i8) -> Note {
-        Note { degree, accidental }
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //!
 //! - **New scales / chord qualities**: add a `let` line to the built-in
 //!   prelude (`src/mul/prelude.mul`) over the `Scale` and `Chord` primitives
-//!   — e.g. `let alt a = Scale 013468A a` or `let m7 a = Chord 1_3b_5_7b a`.
+//!   — e.g. `let alt a = Scale 013468A a` or `let m7 a = Chord 0_3_7_10 a`.
 //!   The vocabulary is pure prelude sugar; the base language has no scale or
 //!   chord tables.
 //! - **New context expressions** (tempo-like settings): add a variant to
@@ -21,8 +21,8 @@
 //! The AST is *semantic*: surface forms such as scale names (`dorian`) and
 //! pitch names (`C4`) are resolved to values (hex scales, semitone tonics) as
 //! they are built, so the compiler works with resolved data rather than
-//! strings. Chord definitions are the exception: specs stay in source form
-//! (1-based degrees with accidentals) so `--ast` dumps stay readable.
+//! strings. Chord specs are resolved too: they are plain semitone offsets
+//! above the root, so `--ast` dumps stay readable.
 
 use crate::mil::Scale;
 
@@ -89,18 +89,20 @@ pub enum Expr {
 
 /// A chord expression: a note spec applied to an inner expression.
 ///
-/// The compiler pushes `spec` (as 0-based root-relative offsets) onto the
-/// MIL Chord stack around the compilation of `inner`, so every played note
-/// of `inner` is expanded into the chord's tones when the MIL is rendered.
-/// `spec` lists the tones root-relative, in the same notation as `_` chords
-/// (1-based degrees with `#`/`b` accidentals): `1_3b_5_7b` is a minor 7th
-/// chord, `1_3_5` a major triad. Degrees may also be negative, counting down
-/// from the root. The degree chords `I`–`VII` (major) and `i`–`vii` (minor)
-/// are prelude constants over this form: `I` ≡ `Chord 1_3_5 1` ≡ `M 1`.
+/// The compiler pushes `spec` (root-relative semitone offsets) onto the MIL
+/// Chord stack around the compilation of `inner`, so every played note of
+/// `inner` is expanded into the chord's constant intervals when the MIL is
+/// rendered — the chord's quality never depends on the current scale.
+/// `spec` lists the tones in semitones above the root (`0` is the root
+/// itself): `0_4_7` is a major triad, `0_3_7_10` a minor 7th chord. Tones
+/// may also be negative, sitting below the root. The degree chords
+/// `I`–`VII` (major) and `i`–`vii` (minor) are prelude constants over this
+/// form: `I` ≡ `Chord 0_4_7 1` ≡ `M 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chord {
-    /// The root-relative tone spec of the chord (`1_3b_5_7b` → four notes).
-    pub spec: Vec<NoteTok>,
+    /// The root-relative tone spec of the chord in semitones
+    /// (`0_3_7_10` → four tones).
+    pub spec: Vec<i16>,
     /// The wrapped expression whose played notes gain the chord tones.
     pub inner: Box<Expr>,
 }
@@ -305,32 +307,15 @@ mod tests {
 
     #[test]
     fn chord_wraps_a_spec_and_an_inner_expression() {
-        // `M7 { 1 4 }` (a prelude definition over `Chord 1_3_5_7`): a major
+        // `M7 { 1 4 }` (a prelude definition over `Chord 0_4_7_11`): a major
         // seventh spec around the inner sequence.
         let e = Expr::Chord(Chord {
-            spec: vec![
-                NoteTok {
-                    degree: 1,
-                    accidental: 0,
-                },
-                NoteTok {
-                    degree: 3,
-                    accidental: 0,
-                },
-                NoteTok {
-                    degree: 5,
-                    accidental: 0,
-                },
-                NoteTok {
-                    degree: 7,
-                    accidental: 0,
-                },
-            ],
+            spec: vec![0, 4, 7, 11],
             inner: Box::new(Expr::Sequence(vec![note(1), note(4)])),
         });
         match e {
             Expr::Chord(c) => {
-                assert_eq!(c.spec.len(), 4);
+                assert_eq!(c.spec, vec![0, 4, 7, 11]);
                 assert!(matches!(*c.inner, Expr::Sequence(_)));
             }
             other => panic!("expected a chord, got {other:?}"),

@@ -407,16 +407,16 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         // `Scale`/`Chord` (Step 2 of functions-plan.md): the spec is a raw
         // word (not an expression), then exactly one wrapped expression.
         // `Scale` desugars to a scale-push context at parse time; `Chord`
-        // becomes a chord expression over the note spec.
+        // becomes a chord expression over the semitone spec.
         Some(WordKind::Scale) => {
             let (input, scale) = scale_spec(input)?;
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Scale(scale)], inner)))
         }
         Some(WordKind::ChordSpec) => {
-            let (input, notes) = chord_spec(input)?;
+            let (input, tones) = chord_spec(input)?;
             let (input, inner) = head_arg(input, scope, params, w)?;
-            Ok((input, chord_expr(notes, inner)))
+            Ok((input, chord_expr(tones, inner)))
         }
         // `inv N a` (roadmap.md): the count word is a raw signed integer
         // (not an expression), then exactly one wrapped expression. Compiles
@@ -563,7 +563,7 @@ enum WordKind {
     ChordNotes(Vec<NoteTok>),
     /// `Scale` — the hex spec word follows (Step 2 of functions-plan.md).
     Scale,
-    /// `Chord` — the `_`-joined note spec word follows.
+    /// `Chord` — the `_`-joined semitone spec word follows.
     ChordSpec,
     /// `inv` — a signed inversion count word follows (`inv N a`, roadmap.md):
     /// N is pushed to the Inversion stack around `a`.
@@ -694,6 +694,13 @@ fn parse_repeat_count(w: &str) -> Option<u16> {
 /// the highest chord tone down; roadmap.md) followed by one or more ASCII
 /// digits, in `i16` range. `0` is a valid count (the identity inversion).
 fn parse_inversion_count(w: &str) -> Option<i16> {
+    parse_signed_i16_word(w)
+}
+
+/// Parse a signed whole-number word: an optional `-` followed by one or more
+/// ASCII digits, in `i16` range. Shared by inversion counts and chord-spec
+/// tones.
+fn parse_signed_i16_word(w: &str) -> Option<i16> {
     let (negative, digits) = match w.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, w),
@@ -805,30 +812,33 @@ fn scale_spec<'a>(input: &'a str) -> PResult<'a, Scale> {
     }
 }
 
-/// Read the `_`-joined note spec word after `Chord` and validate it with
-/// [`parse_chord_notes`]. The error points at the spec word.
-fn chord_spec<'a>(input: &'a str) -> PResult<'a, Vec<NoteTok>> {
+/// Read the `_`-joined semitone spec word after `Chord`: each `_`-separated
+/// part is a signed semitone offset from the root (`0` is the root itself,
+/// negative tones sit below it). The error points at the spec word.
+fn chord_spec<'a>(input: &'a str) -> PResult<'a, Vec<i16>> {
     let spec_start = skip_ws(input);
     let (input, spec) = match word(spec_start) {
         Ok(ok) => ok,
         Err(_) => {
             return Err(nom::Err::Failure(MulErr::new(
                 spec_start,
-                "`Chord` expects a note spec",
+                "`Chord` expects a semitone spec",
             )));
         }
     };
-    match parse_chord_notes(spec) {
-        Some(notes) => Ok((input, notes)),
+    match parse_chord_tones(spec) {
+        Some(tones) => Ok((input, tones)),
         None => Err(nom::Err::Failure(MulErr::new(
             spec_start,
-            if is_zero_note(spec) {
-                ZERO_NOTE.to_string()
-            } else {
-                format!("invalid chord spec `{spec}`")
-            },
+            format!("invalid chord spec `{spec}`"),
         ))),
     }
+}
+
+/// Parse a `_`-joined chord spec: each `_`-separated part is a signed
+/// semitone offset from the root.
+fn parse_chord_tones(spec: &str) -> Option<Vec<i16>> {
+    spec.split('_').map(parse_signed_i16_word).collect()
 }
 
 fn note_expr(tok: NoteTok) -> Expr {
@@ -839,7 +849,7 @@ fn notes_expr(toks: Vec<NoteTok>) -> Expr {
     Expr::Literal(Literal::Notes(toks))
 }
 
-fn chord_expr(spec: Vec<NoteTok>, inner: Expr) -> Expr {
+fn chord_expr(spec: Vec<i16>, inner: Expr) -> Expr {
     Expr::Chord(Chord {
         spec,
         inner: Box::new(inner),
@@ -925,8 +935,8 @@ mod tests {
         assert!(parse("1_0_5").is_err());
         let err = parse("1_0_5").unwrap_err();
         assert!(err.contains("does not exist"), "{err}");
-        let err = parse("Chord 1_0_5 1").unwrap_err();
-        assert!(err.contains("does not exist"), "{err}");
+        // (`Chord` specs are a different notation: semitone offsets, where
+        // `0` is the root itself — see `parses_a_chord_spec_head`.)
         // Repetition heads (`0x`) and the pause (`-`) are not notes.
         assert!(parse("0x 1").is_ok());
         assert!(parse("-").is_ok());
@@ -1030,7 +1040,7 @@ mod tests {
 
     #[test]
     fn parses_a_chord_name_wrapping_a_sequence() {
-        // M7 { 1 4 5 1 } — `M7` is a prelude definition over `Chord 1_3_5_7`.
+        // M7 { 1 4 5 1 } — `M7` is a prelude definition over `Chord 0_4_7_11`.
         let mul = parse_with_prelude("M7 { 1 4 5 1 }").unwrap();
         assert_eq!(
             mul.exprs(),
@@ -1684,7 +1694,7 @@ G major {
         // roots: identical AST to the direct `Chord` form.
         assert_eq!(
             parse_with_prelude("m7 { 1 3 5 }").unwrap().exprs(),
-            parse("Chord 1_3b_5_7b { 1 3 5 }").unwrap().exprs()
+            parse("Chord 0_3_7_10 { 1 3 5 }").unwrap().exprs()
         );
         // Scales desugar to scale contexts, like the `Scale` head.
         assert_eq!(
@@ -1694,14 +1704,14 @@ G major {
             parse("Scale 023578B { 1 2 3 }").unwrap().exprs()
         );
         // Degree constants are the chord definitions applied to their degree:
-        // `I` ≡ `Chord 1_3_5 1`, `ii` ≡ `Chord 1_3b_5 2`.
+        // `I` ≡ `Chord 0_4_7 1`, `ii` ≡ `Chord 0_3_7 2`.
         assert_eq!(
             parse_with_prelude("I").unwrap().exprs(),
-            parse("Chord 1_3_5 1").unwrap().exprs()
+            parse("Chord 0_4_7 1").unwrap().exprs()
         );
         assert_eq!(
             parse_with_prelude("ii").unwrap().exprs(),
-            parse("Chord 1_3b_5 2").unwrap().exprs()
+            parse("Chord 0_3_7 2").unwrap().exprs()
         );
     }
 
@@ -1789,22 +1799,18 @@ G major {
 
     #[test]
     fn parses_a_chord_spec_head() {
-        // `Chord 1_3b_5 1`: the spec is stored as source-form NoteToks.
-        let mul = parse("Chord 1_3b_5 1").unwrap();
-        assert_eq!(
-            mul.exprs(),
-            &[chord(vec![n(1, 0), n(3, -1), n(5, 0)], note(1, 0))]
-        );
+        // `Chord 0_3_7 1`: the spec is a `_`-joined list of root-relative
+        // semitone offsets (here a minor triad).
+        let mul = parse("Chord 0_3_7 1").unwrap();
+        assert_eq!(mul.exprs(), &[chord(vec![0, 3, 7], note(1, 0))]);
     }
 
     #[test]
     fn parses_negative_chord_specs() {
-        // Chord specs take the same note notation: negative degrees count
-        // down from the root (the raw material for inversions below it,
-        // roadmap.md). The spec is stored as-is; the compiler maps the
-        // degrees to offsets.
-        let mul = parse("Chord 1_-5 1").unwrap();
-        assert_eq!(mul.exprs(), &[chord(vec![n(1, 0), n(-5, 0)], note(1, 0))]);
+        // Chord spec tones may be negative, sitting below the root (the raw
+        // material for inversions below it, roadmap.md).
+        let mul = parse("Chord 0_-5 1").unwrap();
+        assert_eq!(mul.exprs(), &[chord(vec![0, -5], note(1, 0))]);
     }
 
     #[test]
@@ -1820,7 +1826,7 @@ G major {
         assert!(parse("Scale { 1 }").is_err()); // the spec is a raw word
         assert!(parse("Scale").is_err()); // missing spec
         assert!(parse("Scale 02479").is_err()); // missing expression
-        assert!(parse("Chord 1_b 1").is_err()); // bad note list
+        assert!(parse("Chord 1_b 1").is_err()); // bad tone list
         assert!(parse("Chord 1_3").is_err()); // missing expression
     }
 
@@ -1834,15 +1840,9 @@ G major {
 
     #[test]
     fn let_bodies_can_use_chord_and_scale_heads() {
-        // `let m7 a = Chord 1_3b_5_7b a` + `m7 1` (the prelude's own shape).
-        let mul = parse("let m7 a = Chord 1_3b_5_7b a\nm7 1").unwrap();
-        assert_eq!(
-            mul.exprs(),
-            &[chord(
-                vec![n(1, 0), n(3, -1), n(5, 0), n(7, -1)],
-                note(1, 0)
-            )]
-        );
+        // `let m7 a = Chord 0_3_7_10 a` + `m7 1` (the prelude's own shape).
+        let mul = parse("let m7 a = Chord 0_3_7_10 a\nm7 1").unwrap();
+        assert_eq!(mul.exprs(), &[chord(vec![0, 3, 7, 10], note(1, 0))]);
     }
 
     // -- Repetition (`Nx a`, roadmap.md) --------------------------------------
@@ -2010,7 +2010,7 @@ G major {
         let mul = parse_with_prelude("M inv 1 1").unwrap();
         match &mul.exprs()[0] {
             Expr::Chord(c) => {
-                assert_eq!(c.spec, vec![n(1, 0), n(3, 0), n(5, 0)]);
+                assert_eq!(c.spec, vec![0, 4, 7]);
                 match &*c.inner {
                     Expr::Context(inner) => {
                         assert_eq!(inner.pushes, vec![Push::Inversion(1)]);
@@ -2059,22 +2059,22 @@ G major {
         chord(minor_spec(), note(deg, 0))
     }
 
-    /// A major triad spec (`1_3_5`), the shape of the prelude's `M`/`I`.
-    fn major_spec() -> Vec<NoteTok> {
-        vec![n(1, 0), n(3, 0), n(5, 0)]
+    /// A major triad spec (`0_4_7`), the shape of the prelude's `M`/`I`.
+    fn major_spec() -> Vec<i16> {
+        vec![0, 4, 7]
     }
 
-    /// A minor triad spec (`1_3b_5`), the shape of the prelude's `m`/`i`.
-    fn minor_spec() -> Vec<NoteTok> {
-        vec![n(1, 0), n(3, -1), n(5, 0)]
+    /// A minor triad spec (`0_3_7`), the shape of the prelude's `m`/`i`.
+    fn minor_spec() -> Vec<i16> {
+        vec![0, 3, 7]
     }
 
-    /// A major seventh spec (`1_3_5_7`), the shape of the prelude's `M7`.
-    fn maj7_spec() -> Vec<NoteTok> {
-        vec![n(1, 0), n(3, 0), n(5, 0), n(7, 0)]
+    /// A major seventh spec (`0_4_7_11`), the shape of the prelude's `M7`.
+    fn maj7_spec() -> Vec<i16> {
+        vec![0, 4, 7, 11]
     }
 
-    fn chord(spec: Vec<NoteTok>, inner: Expr) -> Expr {
+    fn chord(spec: Vec<i16>, inner: Expr) -> Expr {
         Expr::Chord(Chord {
             spec,
             inner: Box::new(inner),

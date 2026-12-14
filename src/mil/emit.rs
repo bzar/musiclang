@@ -76,14 +76,10 @@ fn value_text(value: &Value) -> String {
     match value {
         // Scale and Tonic are hexadecimal in MIL text (see SPEC.md).
         Value::Scale(scale) => scale.to_hex(),
-        // Chord is a `_`-joined note list, like the `_` chords in a PLAY.
-        Value::Chord(notes) => notes
+        // Chord is a `_`-joined list of root-relative semitone offsets.
+        Value::Chord(tones) => tones
             .iter()
-            .map(|note| {
-                let mut text = String::new();
-                emit_note(&mut text, note);
-                text
-            })
+            .map(|tone| tone.to_string())
             .collect::<Vec<_>>()
             .join("_"),
         Value::Tonic(tonic) => format!("{tonic:X}"),
@@ -109,23 +105,7 @@ mod tests {
                 Stack::Scale,
                 Value::Scale(Scale::from_hex("023579A").unwrap()),
             ),
-            Statement::Push(
-                Stack::Chord,
-                Value::Chord(vec![
-                    Note {
-                        degree: 0,
-                        accidental: 0,
-                    },
-                    Note {
-                        degree: 2,
-                        accidental: -1,
-                    },
-                    Note {
-                        degree: 4,
-                        accidental: 0,
-                    },
-                ]),
-            ),
+            Statement::Push(Stack::Chord, Value::Chord(vec![0, 3, 7])),
             Statement::Push(Stack::Tonic, Value::Tonic(10)),
             Statement::Push(Stack::Duration, Value::Duration(128)),
             Statement::Play(vec![
@@ -156,7 +136,7 @@ mod tests {
             emit(&mil),
             "\
 PUSH Scale 023579A
-PUSH Chord 0_2b_4
+PUSH Chord 0_3_7
 PUSH Tonic A
 PUSH Duration 128
 PLAY 0_2b_4# - 7

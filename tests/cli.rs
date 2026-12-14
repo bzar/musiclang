@@ -165,7 +165,7 @@ fn prelude_names_compile_end_to_end() {
     assert_eq!(
         run.stdout_str(),
         "\
-PUSH Chord 0_2b_4_6b
+PUSH Chord 0_3_7_10
 PLAY 0 2 4
 POP Chord
 PUSH Scale 023578B
@@ -275,7 +275,7 @@ fn inversions_compile_end_to_end() {
     assert_eq!(
         mil.stdout_str(),
         "\
-PUSH Chord 0_2_4
+PUSH Chord 0_4_7
 PUSH Inversion 1
 PLAY 0
 POP Inversion

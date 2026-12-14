@@ -1,7 +1,7 @@
 PLAY 0_2_4
-PUSH Chord 0_2_4_6
+PUSH Chord 0_4_7_11
 PLAY 0 3 4 0
 POP Chord
-PUSH Chord 0_2b_4
+PUSH Chord 0_3_7
 PLAY 1
 POP Chord

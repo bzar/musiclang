@@ -12,7 +12,7 @@ The value stacks and their defaults are:
 - Scale = 024579B
   - Hexadecimal representation for the major (ionian) scale, each note represented as semitones from tonic
 - Chord = 0
-  - Chord tones as 0-based root-relative offsets, in the same notation as `_` chords in a PLAY; the root alone is the default, so chord expansion is the identity until a chord is pushed
+  - Chord tones as root-relative semitone offsets (`_`-joined signed decimals, e.g. `0_4_7` for a major triad); every played note is rendered through the scale (the root) and then expanded into these constant intervals, so a chord's quality never depends on the current scale. The root alone is the default, so chord expansion is the identity until a chord is pushed
 - Inversion = 0
   - A signed count of chord inversions applied when the Chord stack is rendered to MIDI: a positive N moves the chord's lowest tone up an octave N times, a negative N moves the highest tone down an octave N times instead
 - Tonic = 0
@@ -129,7 +129,7 @@ M7 { 1 4 5 1 }
 ```
 
 ```MIL
-PUSH Chord 0_2_4_6
+PUSH Chord 0_4_7_11
 PLAY 0 3 4 0
 POP Chord
 ```
@@ -185,28 +185,28 @@ PLAY 0 2 4
 POP Scale
 ```
 
-`Chord <spec> <expr>` pushes the chord's tones onto the Chord stack around the wrapped expression, so every played note inside is expanded into the chord when the MIL is rendered to MIDI. `<spec>` is a `_`-joined note list relative to the root, in the same notation as `_` chords (1-based degrees with `#`/`b` accidentals; degrees may be negative, counting down from the root):
+`Chord <spec> <expr>` pushes the chord's tones onto the Chord stack around the wrapped expression, so every played note inside is expanded into the chord when the MIL is rendered to MIDI. `<spec>` is a `_`-joined list of root-relative semitone offsets: each part is a signed decimal (`0` is the root itself, negative tones sit below it), and the offsets are exact — no accidentals. Like `Scale`'s hex digits, the spec is in semitones, so the chord's intervals are constant and its quality never depends on the current scale:
 
 ```MUL
-Chord 1_3b_5_7b { 1 4 5 1 }
+Chord 0_3_7_10 { 1 4 5 1 }
 ```
 
 ```MIL
-PUSH Chord 0_2b_4_6b
+PUSH Chord 0_3_7_10
 PLAY 0 3 4 0
 POP Chord
 ```
 
 ### Inversions
 
-A chord inversion head `inv N <expr>` pushes N onto the Inversion stack around the wrapped expression, re-voicing the chord that every played note inside is expanded into when the MIL is rendered to MIDI. N is a signed decimal count: a positive N moves the chord's lowest tone up an octave N times — re-finding the lowest tone after each move — and a negative N moves the highest tone down an octave N times instead. One octave is one scale length in degrees, so a moved tone is always exactly 12 semitones above (or below) where it was, for any scale. Like every head, `inv` takes exactly one expression as its argument:
+A chord inversion head `inv N <expr>` pushes N onto the Inversion stack around the wrapped expression, re-voicing the chord that every played note inside is expanded into when the MIL is rendered to MIDI. N is a signed decimal count: a positive N moves the chord's lowest tone up an octave N times — re-finding the lowest tone after each move — and a negative N moves the highest tone down an octave N times instead. Chord tones are semitone offsets, so an octave is unconditionally 12 semitones: a moved tone is always exactly 12 semitones above (or below) where it was, for any scale. Like every head, `inv` takes exactly one expression as its argument:
 
 ```MUL
 M inv 1 1
 ```
 
 ```MIL
-PUSH Chord 0_2_4
+PUSH Chord 0_4_7
 PUSH Inversion 1
 PLAY 0
 POP Inversion
@@ -220,11 +220,11 @@ In the default C4 major context this plays C5, E4 and G4 together: the major tri
 Top-level `let` items define constants and functions as pure syntactic sugar: a use of a defined name is replaced by its body at parse time (substitution, not evaluation — the MIL never sees the sugar).
 
 ```MUL
-let m7 a = Chord 1_3b_5_7b a
+let m7 a = Chord 0_3_7_10 a
 m7 { 1 4 5 1 }
 ```
 
-compiles to the same MIL as the hand-written `Chord 1_3b_5_7b { 1 4 5 1 }`.
+compiles to the same MIL as the hand-written `Chord 0_3_7_10 { 1 4 5 1 }`.
 
 - A name with no parameters is a *constant*: `let I = M 1` clones its body at every use and never consumes a following expression.
 - A name with parameters is a *function*: each use consumes exactly as many following expressions as the function has parameters, substituted structurally for them.

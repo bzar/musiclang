@@ -10,11 +10,11 @@
 //!   positive degree `n` becomes `n - 1`, a negative degree passes through
 //!   unchanged (`-1` is the note before the tonic on both sides); `_`
 //!   literals become one multi-note `PLAY` event.
-//! - Chord expressions push their spec — mapped to 0-based root-relative
-//!   offsets (see [`spec_offsets`]) — onto the Chord stack, compile the
-//!   inner expression, and pop. The expansion of played notes into chord
-//!   tones happens in `mil_midi` when the notes are rendered. Pauses carry
-//!   no degree and pass through unchanged.
+//! - Chord expressions push their spec — root-relative semitone offsets,
+//!   exact intervals independent of the scale — onto the Chord stack,
+//!   compile the inner expression, and pop. The expansion of played notes
+//!   into chord tones happens in `mil_midi` when the notes are rendered.
+//!   Pauses carry no degree and pass through unchanged.
 //! - `[ ]` blocks allocate unused tracks, `SYNC` the current track with the
 //!   allocated ones, compile each expression under its own `PUSH Track`/
 //!   `POP Track`, and `SYNC` again (see SPEC.md).
@@ -93,7 +93,7 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
         Expr::Chord(chord) => {
             let mut out = vec![Statement::Push(
                 Stack::Chord,
-                Value::Chord(spec_offsets(&chord.spec)),
+                Value::Chord(chord.spec.clone()),
             )];
             out.extend(compile_expr(&chord.inner, state));
             out.push(Statement::Pop(Stack::Chord));
@@ -200,22 +200,6 @@ fn compile_concurrent(exprs: &[Expr], state: &mut State) -> Vec<Statement> {
     }
     out.push(Statement::Sync(sync_targets));
     out
-}
-
-/// Chord tones as 0-based (degree, accidental) offsets from the root note,
-/// pushed onto the Chord stack: every spec note maps through [`mil_degree`] —
-/// `1_3b_5` → `0_2b_4` — and negative spec notes (which count down from the
-/// root) map to negative offsets. The `mil_midi` renderer adds these offsets
-/// to every played note. **To add a chord**, add a `let` line to the prelude
-/// over the `Chord` primitive (see the MUL module docs); the compiler needs
-/// no changes.
-fn spec_offsets(spec: &[NoteTok]) -> Vec<Note> {
-    spec.iter()
-        .map(|n| Note {
-            degree: mil_degree(n.degree),
-            accidental: n.accidental,
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -328,7 +312,7 @@ SYNC 0 1 2 3
     fn golden_m7_example() {
         assert_eq!(
             compile_to_text("M7 { 1 4 5 1 }"),
-            "PUSH Chord 0_2_4_6\nPLAY 0 3 4 0\nPOP Chord\n"
+            "PUSH Chord 0_4_7_11\nPLAY 0 3 4 0\nPOP Chord\n"
         );
     }
 
@@ -349,7 +333,7 @@ SYNC 0 1 2 3
         );
         assert_eq!(
             compile_to_text("let f a = M7 a\nf { 1 4 5 1 }"),
-            "PUSH Chord 0_2_4_6\nPLAY 0 3 4 0\nPOP Chord\n"
+            "PUSH Chord 0_4_7_11\nPLAY 0 3 4 0\nPOP Chord\n"
         );
     }
 
@@ -385,28 +369,28 @@ SYNC 0 1 2 3
 
     #[test]
     fn golden_chord_spec_matches_the_named_chord() {
-        // `Chord 1_3_5 { 1 4 5 1 }` is byte-identical to the prelude's
+        // `Chord 0_4_7 { 1 4 5 1 }` is byte-identical to the prelude's
         // named chord `M { 1 4 5 1 }`.
         assert_eq!(
-            compile_to_text("Chord 1_3_5 { 1 4 5 1 }"),
+            compile_to_text("Chord 0_4_7 { 1 4 5 1 }"),
             compile_to_text("M { 1 4 5 1 }")
         );
         assert_eq!(
-            compile_to_text("Chord 1_3_5 { 1 4 5 1 }"),
-            "PUSH Chord 0_2_4\nPLAY 0 3 4 0\nPOP Chord\n"
+            compile_to_text("Chord 0_4_7 { 1 4 5 1 }"),
+            "PUSH Chord 0_4_7\nPLAY 0 3 4 0\nPOP Chord\n"
         );
     }
 
     #[test]
     fn golden_chord_spec_voicings() {
-        // A minor-7 spec (`1_3b_5_7b`): 0-based offsets from the root.
+        // A minor-7 spec (`0_3_7_10`): semitone offsets from the root.
         assert_eq!(
-            compile_to_text("Chord 1_3b_5_7b { 1 }"),
-            "PUSH Chord 0_2b_4_6b\nPLAY 0\nPOP Chord\n"
+            compile_to_text("Chord 0_3_7_10 { 1 }"),
+            "PUSH Chord 0_3_7_10\nPLAY 0\nPOP Chord\n"
         );
         // Single-note spec: the root voicing is the identity chord.
         assert_eq!(
-            compile_to_text("Chord 1 { 1 4 }"),
+            compile_to_text("Chord 0 { 1 4 }"),
             "PUSH Chord 0\nPLAY 0 3\nPOP Chord\n"
         );
     }
@@ -453,16 +437,16 @@ SYNC 0 1 2 3
     #[test]
     fn golden_let_with_chord_and_scale_heads() {
         // The prelude's own shape, under a user name (`m7` itself is
-        // reserved): `let my7 a = Chord 1_3b_5_7b a` applied to a sequence
+        // reserved): `let my7 a = Chord 0_3_7_10 a` applied to a sequence
         // of roots, identical to the direct `Chord` form.
-        let sugar = "let my7 a = Chord 1_3b_5_7b a\nmy7 { 1 4 5 1 }";
+        let sugar = "let my7 a = Chord 0_3_7_10 a\nmy7 { 1 4 5 1 }";
         assert_eq!(
             compile_to_text(sugar),
-            compile_to_text("Chord 1_3b_5_7b { 1 4 5 1 }")
+            compile_to_text("Chord 0_3_7_10 { 1 4 5 1 }")
         );
         assert_eq!(
             compile_to_text(sugar),
-            "PUSH Chord 0_2b_4_6b\nPLAY 0 3 4 0\nPOP Chord\n"
+            "PUSH Chord 0_3_7_10\nPLAY 0 3 4 0\nPOP Chord\n"
         );
         // Scales work the same way.
         assert_eq!(
@@ -479,7 +463,7 @@ SYNC 0 1 2 3
         // Chord stack, the roots play inside it.
         assert_eq!(
             compile_to_text("m7 { 1 3 5 }"),
-            "PUSH Chord 0_2b_4_6b\nPLAY 0 2 4\nPOP Chord\n"
+            "PUSH Chord 0_3_7_10\nPLAY 0 2 4\nPOP Chord\n"
         );
     }
 
@@ -499,17 +483,17 @@ SYNC 0 1 2 3
         // `Scale` forms.
         assert_eq!(
             compile_to_text("M7 { 1 4 5 1 }"),
-            compile_to_text("Chord 1_3_5_7 { 1 4 5 1 }")
+            compile_to_text("Chord 0_4_7_11 { 1 4 5 1 }")
         );
-        assert_eq!(compile_to_text("M 1"), compile_to_text("Chord 1_3_5 1"));
-        assert_eq!(compile_to_text("m 2"), compile_to_text("Chord 1_3b_5 2"));
+        assert_eq!(compile_to_text("M 1"), compile_to_text("Chord 0_4_7 1"));
+        assert_eq!(compile_to_text("m 2"), compile_to_text("Chord 0_3_7 2"));
         assert_eq!(
             compile_to_text("dorian 1"),
             compile_to_text("Scale 023579A 1")
         );
         assert_eq!(
             compile_to_text("M 1"),
-            "PUSH Chord 0_2_4\nPLAY 0\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPLAY 0\nPOP Chord\n"
         );
     }
 
@@ -519,19 +503,19 @@ SYNC 0 1 2 3
         // `M 7` (a major triad on degree 7) — no argument needed.
         assert_eq!(
             compile_to_text("I"),
-            "PUSH Chord 0_2_4\nPLAY 0\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPLAY 0\nPOP Chord\n"
         );
         assert_eq!(
             compile_to_text("ii"),
-            "PUSH Chord 0_2b_4\nPLAY 1\nPOP Chord\n"
+            "PUSH Chord 0_3_7\nPLAY 1\nPOP Chord\n"
         );
         assert_eq!(
             compile_to_text("VII"),
-            "PUSH Chord 0_2_4\nPLAY 6\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPLAY 6\nPOP Chord\n"
         );
         assert_eq!(
             compile_to_text("{ I ii }"),
-            compile_to_text("Chord 1_3_5 1 Chord 1_3b_5 2")
+            compile_to_text("Chord 0_4_7 1 Chord 0_3_7 2")
         );
     }
 
@@ -540,7 +524,7 @@ SYNC 0 1 2 3
         // Words with `-`, `#`, `/` resolve through the prelude like any name.
         assert_eq!(
             compile_to_text("Dom7#9 1"),
-            compile_to_text("Chord 1_3_5_7b_9# 1")
+            compile_to_text("Chord 0_4_7_10_15 1")
         );
         assert_eq!(
             compile_to_text("locrian-#2 1"),
@@ -579,11 +563,11 @@ SYNC 0 1 2 3
 
     #[test]
     fn golden_inv_example_from_the_roadmap() {
-        // `M inv 1 1` becomes `PUSH Chord 0_2_4 PUSH Inversion 1 PLAY 0
+        // `M inv 1 1` becomes `PUSH Chord 0_4_7 PUSH Inversion 1 PLAY 0
         // POP Inversion POP Chord` (roadmap.md).
         assert_eq!(
             compile_to_text("M inv 1 1"),
-            "PUSH Chord 0_2_4\nPUSH Inversion 1\nPLAY 0\nPOP Inversion\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPUSH Inversion 1\nPLAY 0\nPOP Inversion\nPOP Chord\n"
         );
     }
 
@@ -607,14 +591,14 @@ SYNC 0 1 2 3
         // The inversion sits inside the chord push: chord outside, inversion
         // inside, so every note of the wrapped expression renders inverted.
         assert_eq!(
-            compile_to_text("Chord 1_3_5 inv 1 1"),
-            "PUSH Chord 0_2_4\nPUSH Inversion 1\nPLAY 0\nPOP Inversion\nPOP Chord\n"
+            compile_to_text("Chord 0_4_7 inv 1 1"),
+            "PUSH Chord 0_4_7\nPUSH Inversion 1\nPLAY 0\nPOP Inversion\nPOP Chord\n"
         );
         // And an inversion inside a chord head (the prelude `M` shape) is
         // byte-identical to the direct `Chord` form.
         assert_eq!(
             compile_to_text("M inv 3 1"),
-            compile_to_text("Chord 1_3_5 inv 3 1")
+            compile_to_text("Chord 0_4_7 inv 3 1")
         );
     }
 
@@ -650,7 +634,7 @@ SYNC 0 1 2 3
         // Adjacent literals fold; a chord in between splits the PLAYs.
         assert_eq!(
             compile_to_text("1 M 5 3"),
-            "PLAY 0\nPUSH Chord 0_2_4\nPLAY 4\nPOP Chord\nPLAY 2\n"
+            "PLAY 0\nPUSH Chord 0_4_7\nPLAY 4\nPOP Chord\nPLAY 2\n"
         );
     }
 
@@ -678,14 +662,14 @@ SYNC 0 1 2 3
 
     #[test]
     fn minor_chords_flatten_the_third() {
-        // m 1 -> chord 0_2b_4 on degree 0; ii (m 2) -> the same chord on 1.
+        // m 1 -> chord 0_3_7 on degree 0; ii (m 2) -> the same chord on 1.
         assert_eq!(
             compile_to_text("m 1"),
-            "PUSH Chord 0_2b_4\nPLAY 0\nPOP Chord\n"
+            "PUSH Chord 0_3_7\nPLAY 0\nPOP Chord\n"
         );
         assert_eq!(
             compile_to_text("ii"),
-            "PUSH Chord 0_2b_4\nPLAY 1\nPOP Chord\n"
+            "PUSH Chord 0_3_7\nPLAY 1\nPOP Chord\n"
         );
     }
 
@@ -693,11 +677,11 @@ SYNC 0 1 2 3
     fn major_chords_and_degrees() {
         assert_eq!(
             compile_to_text("M 1"),
-            "PUSH Chord 0_2_4\nPLAY 0\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPLAY 0\nPOP Chord\n"
         );
         assert_eq!(
             compile_to_text("I"),
-            "PUSH Chord 0_2_4\nPLAY 0\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPLAY 0\nPOP Chord\n"
         );
     }
 
@@ -706,7 +690,7 @@ SYNC 0 1 2 3
         // The pause passes through; the chord stack is unaffected by it.
         assert_eq!(
             compile_to_text("M { 1 - 5 }"),
-            "PUSH Chord 0_2_4\nPLAY 0 - 4\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPLAY 0 - 4\nPOP Chord\n"
         );
     }
 
@@ -716,7 +700,7 @@ SYNC 0 1 2 3
         // context (the chord is pushed first, popped last).
         assert_eq!(
             compile_to_text("M dorian 1"),
-            "PUSH Chord 0_2_4\nPUSH Scale 023579A\nPLAY 0\nPOP Scale\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPUSH Scale 023579A\nPLAY 0\nPOP Scale\nPOP Chord\n"
         );
     }
 
@@ -728,7 +712,7 @@ SYNC 0 1 2 3
         assert_eq!(
             text,
             "\
-PUSH Chord 0_2_4
+PUSH Chord 0_4_7
 SYNC 0 1 2
 PUSH Track 1
 PLAY 0
@@ -845,28 +829,28 @@ PUSH Track 2
 PUSH Tonic 0
 PUSH Octave 3
 PUSH Duration 128
-PUSH Chord 0_2_4
+PUSH Chord 0_4_7
 PLAY 0
 POP Chord
-PUSH Chord 0_2b_4
+PUSH Chord 0_3_7
 PLAY 1
 POP Chord
-PUSH Chord 0_2b_4
+PUSH Chord 0_3_7
 PLAY 2
 POP Chord
-PUSH Chord 0_2b_4
+PUSH Chord 0_3_7
 PLAY 1
 POP Chord
-PUSH Chord 0_2b_4
+PUSH Chord 0_3_7
 PLAY 2
 POP Chord
-PUSH Chord 0_2b_4
+PUSH Chord 0_3_7
 PLAY 1
 POP Chord
-PUSH Chord 0_2_4
+PUSH Chord 0_4_7
 PLAY 0
 POP Chord
-PUSH Chord 0_2b_4
+PUSH Chord 0_3_7
 PLAY 1
 POP Chord
 POP Duration
@@ -976,15 +960,16 @@ SYNC 0 1 2
     }
 
     #[test]
-    fn chord_specs_accept_negative_degrees() {
-        // Negative spec notes map to negative offsets from the root — the
-        // raw material for inversions below the root (roadmap.md).
+    fn chord_specs_accept_negative_tones() {
+        // Negative spec tones sit below the root — the raw material for
+        // inversions below it (roadmap.md). Specs are semitones and pass
+        // through unchanged.
         assert_eq!(
-            compile_to_text("Chord 1_-5 1"),
+            compile_to_text("Chord 0_-5 1"),
             "PUSH Chord 0_-5\nPLAY 0\nPOP Chord\n"
         );
         assert_eq!(
-            compile_to_text("Chord -3_-1_1 1"),
+            compile_to_text("Chord -3_-1_0 1"),
             "PUSH Chord -3_-1_0\nPLAY 0\nPOP Chord\n"
         );
     }
@@ -1026,8 +1011,8 @@ SYNC 0 1 2
             "let f a = tempo 60 1/4 a\nf { 1 2 3 }",
             // `Scale`/`Chord` heads (functions-plan.md Step 2).
             "Scale 02479 { 1 2 3 }",
-            "Chord 1_3b_5_7b { 1 - 5 }",
-            "let my7 a = Chord 1_3b_5_7b a\nmy7 { 1 4 5 1 }",
+            "Chord 0_3_7_10 { 1 - 5 }",
+            "let my7 a = Chord 0_3_7_10 a\nmy7 { 1 4 5 1 }",
             // Degree constants (functions-plan.md Step 4).
             "I ii iii ii",
             // Repetition (roadmap.md).
@@ -1036,7 +1021,7 @@ SYNC 0 1 2
             "2x dorian 1",
             // Wrapping and negative degrees (roadmap.md).
             "8 15 16 -1 -3",
-            "Chord 1_-5 1",
+            "Chord 0_-5 1",
             // Chord inversions (roadmap.md).
             "inv 1 1",
             "M inv -2 1_3_5",

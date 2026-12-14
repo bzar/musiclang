@@ -61,7 +61,9 @@ usage error.
 - Chord expressions wrap the following expression in a chord: the general
   `Chord <spec> <expr>` primitive plus the prelude's vocabulary
   (`M`/`m`/`M7`, `m7`, `Dom7#9`, `sus4`, …, and the degree shorthands
-  `I`–`VII`/`i`–`vii`). The spec goes onto the Chord stack and the MIL
+  `I`–`VII`/`i`–`vii`). The spec is a `_`-joined list of root-relative
+  semitone offsets (`0_4_7` = major triad) — constant intervals, so a chord
+  sounds the same in any scale. It goes onto the Chord stack and the MIL
   renderer expands every played note into it.
 - Chord inversions: `inv N <expr>` pushes N onto the Inversion stack; when
   the MIL renders, a positive N moves the chord's lowest tone up an octave
@@ -72,7 +74,7 @@ usage error.
   ...), pitch names (`F5` → Tonic + Octave), `tempo 60`, and durations
   (`1/4`, `1/2` ... fractions of a whole note).
 - Top-level `let` items define constants and functions as parse-time sugar
-  (`let m7 a = Chord 1_3b_5_7b a`). The built-in prelude
+  (`let m7 a = Chord 0_3_7_10 a`). The built-in prelude
   (`src/mul/prelude.mul`, always loaded for MUL inputs) uses them for the
   whole chord/scale vocabulary: 54 chords, 31 scales, and the degree
   shorthands — the base language itself has no scale or chord tables.
@@ -83,7 +85,7 @@ defaults per SPEC.md:
 
 ```
 PUSH Scale 024579B   PUSH Tonic 5      set a stack value
-PUSH Chord 0_2b_4    set the chord stack (expands every played note)
+PUSH Chord 0_3_7     set the chord stack (semitone offsets; expands every played note)
 PUSH Inversion 1     re-voice the chord (lowest tone up an octave per count)
 POP Duration        pop a stack (defaults are never popped)
 PLAY 0_2b_4 - 7     play notes/pauses on the current track

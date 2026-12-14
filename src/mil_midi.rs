@@ -15,15 +15,15 @@
 //!   1 duration unit = 1 tick).
 //! - Note numbers: the SPEC formula plus 12, clamped to 0..=127, so
 //!   Octave 4 = middle C = MIDI 60.
-//! - Chord expansion: every played note is expanded into the tones on top
-//!   of the Chord stack (0-based root-relative offsets added to the note's
-//!   degree and accidental). The default chord is the root alone, so
-//!   expansion is the identity.
+//! - Chord expansion: every played note is rendered through the scale (the
+//!   chord root) and then expanded into the constant semitone offsets on top
+//!   of the Chord stack — the chord's intervals never depend on the current
+//!   scale. The default chord is the root alone, so expansion is the identity.
 //! - Chord inversion (roadmap.md): the top of the Inversion stack moves the
-//!   chord's lowest tone an octave up (one scale length in degrees) per
-//!   positive count, re-finding the lowest tone after each move; negative
-//!   counts move the highest tone an octave down instead. The default 0
-//!   leaves the chord as pushed.
+//!   chord's lowest tone an octave (12 semitones) up per positive count,
+//!   re-finding the lowest tone after each move; negative counts move the
+//!   highest tone an octave down instead. The default 0 leaves the chord as
+//!   pushed.
 //! - Fixed note-on velocity ([`VELOCITY`]); note-off uses velocity 0.
 //! - The default tempo is emitted as a set-tempo meta event at tick 0 on
 //!   track 0; tempo changes are emitted globally at the current position.
@@ -234,7 +234,7 @@ impl State {
 
     fn play(&mut self, events: &[PlayEvent]) {
         let scale = self.top_scale().clone();
-        let chord = invert_chord(self.top_chord(), self.top_inversion(), scale.len());
+        let chord = invert_chord(self.top_chord(), self.top_inversion());
         let tonic = self.top_tonic();
         let octave = self.top_octave();
         let duration = u32::from(self.top_duration());
@@ -244,16 +244,14 @@ impl State {
             let tick = self.positions[track];
             match event {
                 PlayEvent::Notes(notes) => {
-                    // Chord expansion: every played note sounds as a chord
-                    // tone group from the top of the Chord stack (0-based
-                    // offsets from the note).
+                    // Chord expansion: every played note sounds as a chord —
+                    // the note itself renders through the scale (the root),
+                    // the chord tones are constant semitone offsets on top.
                     for note in notes {
-                        for tone in &chord {
-                            let degree = note.degree.saturating_add(tone.degree);
-                            let accidental = note.accidental.saturating_add(tone.accidental);
-                            let midi = note_value(
-                                scale.note_semitones(degree, accidental, tonic, octave) + 12,
-                            );
+                        let root =
+                            scale.note_semitones(note.degree, note.accidental, tonic, octave);
+                        for &tone in &chord {
+                            let midi = note_value(root + i32::from(tone) + 12);
                             self.tracks[track].push(Event::Message {
                                 tick,
                                 message: MidiMessage::NoteOn(channel, midi, velocity_value()),
@@ -315,7 +313,7 @@ impl State {
             .expect("Scale stack holds Scale values")
     }
 
-    fn top_chord(&self) -> &[crate::mil::Note] {
+    fn top_chord(&self) -> &[i16] {
         self.top(Stack::Chord)
             .as_chord()
             .expect("Chord stack holds Chord values")
@@ -378,32 +376,22 @@ impl State {
 /// Apply a chord inversion to the root-relative chord tones (roadmap.md): a
 /// positive `inversion` moves the lowest tone an octave up and repeats,
 /// re-finding the lowest tone after each move; a negative `inversion` moves
-/// the highest tone an octave down instead; `0` is the identity. One octave
-/// is `octave` degrees — the scale length, since degrees wrap over the scale
-/// (`degree + len` is exactly 12 semitones above `degree`) — so an inverted
-/// chord keeps its pitch classes, only re-voiced across octaves.
-fn invert_chord(
-    tones: &[crate::mil::Note],
-    inversion: i16,
-    octave: usize,
-) -> Vec<crate::mil::Note> {
+/// the highest tone an octave down instead; `0` is the identity. Tones are
+/// semitone offsets, so an octave is unconditionally 12 semitones — an
+/// inverted chord keeps its pitches, only re-voiced across octaves.
+fn invert_chord(tones: &[i16], inversion: i16) -> Vec<i16> {
     let mut tones = tones.to_vec();
-    let octave = i16::try_from(octave).unwrap_or(i16::MAX);
     for _ in 0..inversion.unsigned_abs() {
-        let step = if inversion > 0 {
-            octave
-        } else {
-            octave.saturating_neg()
-        };
+        let step = if inversion > 0 { 12 } else { -12 };
         let extreme = if inversion > 0 {
-            tones.iter().map(|t| t.degree).min()
+            tones.iter().min()
         } else {
-            tones.iter().map(|t| t.degree).max()
+            tones.iter().max()
         };
-        if let Some(degree) = extreme
-            && let Some(tone) = tones.iter_mut().find(|t| t.degree == degree)
+        if let Some(&extreme) = extreme
+            && let Some(tone) = tones.iter_mut().find(|t| **t == extreme)
         {
-            tone.degree = tone.degree.saturating_add(step);
+            *tone = tone.saturating_add(step);
         }
     }
     tones
@@ -521,8 +509,8 @@ mod tests {
     #[test]
     fn chord_stack_expands_played_notes() {
         // The top of the Chord stack expands every played note: degree 0
-        // with tones 0_2_4 sounds C4, E4, G4 together.
-        let midi = compile(&parse("PUSH Chord 0_2_4\nPLAY 0\nPOP Chord\n").unwrap());
+        // with tones 0_4_7 sounds C4, E4, G4 together.
+        let midi = compile(&parse("PUSH Chord 0_4_7\nPLAY 0\nPOP Chord\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -539,8 +527,9 @@ mod tests {
 
     #[test]
     fn chord_stack_expands_every_note_of_a_run() {
-        // Each note of the run is expanded: 0 → C4 E4 G4, 2 (E4) → E4 G4 B4.
-        let midi = compile(&parse("PUSH Chord 0_2_4\nPLAY 0 2\nPOP Chord\n").unwrap());
+        // Each note of the run is expanded with the same constant intervals:
+        // 0 → C4 E4 G4, 2 (E4) → E4 G#4 B4 (the triad shape on E).
+        let midi = compile(&parse("PUSH Chord 0_4_7\nPLAY 0 2\nPOP Chord\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -552,19 +541,19 @@ mod tests {
                 off(Channel::Ch1, 64, 64),
                 off(Channel::Ch1, 64, 67),
                 on(Channel::Ch1, 64, 64),
-                on(Channel::Ch1, 64, 67),
+                on(Channel::Ch1, 64, 68),
                 on(Channel::Ch1, 64, 71),
                 off(Channel::Ch1, 128, 64),
-                off(Channel::Ch1, 128, 67),
+                off(Channel::Ch1, 128, 68),
                 off(Channel::Ch1, 128, 71),
             ]
         );
     }
 
     #[test]
-    fn chord_stack_tones_take_accidentals() {
-        // A minor triad: the flat applies to the tone's degree.
-        let midi = compile(&parse("PUSH Chord 0_2b_4\nPLAY 0\nPOP Chord\n").unwrap());
+    fn chord_stack_minor_triad() {
+        // A minor triad: the flat third is just 3 semitones.
+        let midi = compile(&parse("PUSH Chord 0_3_7\nPLAY 0\nPOP Chord\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -581,16 +570,16 @@ mod tests {
 
     #[test]
     fn chord_stack_negative_tones_count_down_from_the_root() {
-        // Tones -3 and -1 wrap below the tonic: G3 and B3 under C4.
+        // Tones -3 and -1 sit below the root: A3 and B3 under C4.
         let midi = compile(&parse("PUSH Chord -3_-1_0\nPLAY 0\nPOP Chord\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
                 tempo(0, 600_000),
-                on(Channel::Ch1, 0, 55),
+                on(Channel::Ch1, 0, 57),
                 on(Channel::Ch1, 0, 59),
                 on(Channel::Ch1, 0, 60),
-                off(Channel::Ch1, 64, 55),
+                off(Channel::Ch1, 64, 57),
                 off(Channel::Ch1, 64, 59),
                 off(Channel::Ch1, 64, 60),
             ]
@@ -598,9 +587,9 @@ mod tests {
     }
 
     #[test]
-    fn chord_stack_tones_wrap_over_the_scale_length() {
-        // Tone 7 is the tonic an octave up: C4 and C5.
-        let midi = compile(&parse("PUSH Chord 0_7\nPLAY 0\nPOP Chord\n").unwrap());
+    fn chord_stack_octave_tone_is_twelve_semitones() {
+        // Tone 12 is the root an octave up, in any scale: C4 and C5.
+        let midi = compile(&parse("PUSH Chord 0_12\nPLAY 0\nPOP Chord\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -617,7 +606,7 @@ mod tests {
     fn chord_pop_restores_the_default() {
         // After POP Chord the root-only default is back: the second note is
         // a single C4, not a triad.
-        let midi = compile(&parse("PUSH Chord 0_2_4\nPLAY 0\nPOP Chord\nPLAY 0\n").unwrap());
+        let midi = compile(&parse("PUSH Chord 0_4_7\nPLAY 0\nPOP Chord\nPLAY 0\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -636,12 +625,12 @@ mod tests {
 
     // -- Chord inversions (roadmap.md) ----------------------------------------
 
-    /// Render `PUSH Chord 0_2_4 PUSH Inversion N PLAY 0 POP Inversion POP
+    /// Render `PUSH Chord 0_4_7 PUSH Inversion N PLAY 0 POP Inversion POP
     /// Chord` and return the track's events.
     fn inversion_track(n: i16) -> Vec<Event> {
         compile(
             &parse(&format!(
-                "PUSH Chord 0_2_4\nPUSH Inversion {n}\nPLAY 0\nPOP Inversion\nPOP Chord\n"
+                "PUSH Chord 0_4_7\nPUSH Inversion {n}\nPLAY 0\nPOP Inversion\nPOP Chord\n"
             ))
             .unwrap(),
         )
@@ -653,10 +642,10 @@ mod tests {
     fn inversion_moves_the_lowest_tone_up_octave_per_count() {
         // The roadmap's examples, rendered in the default context (C major,
         // Octave 4; middle C = MIDI 60): each positive count moves the
-        // lowest chord tone up one octave (7 degrees), re-finding the
+        // lowest chord tone up one octave (12 semitones), re-finding the
         // lowest after each move.
         //
-        // inv 0: 0_2_4 → C4 E4 G4.
+        // inv 0: 0_4_7 → C4 E4 G4.
         assert_eq!(
             inversion_track(0),
             vec![
@@ -669,8 +658,8 @@ mod tests {
                 off(Channel::Ch1, 64, 67),
             ]
         );
-        // inv 1: 0_2_4 → 7_2_4 → C5 E4 G4 (first inversion, root an octave
-        // up). Tones emit in their (in-place) order: 7 first.
+        // inv 1: 0_4_7 → 12_4_7 → C5 E4 G4 (first inversion, root an octave
+        // up). Tones emit in their (in-place) order: 12 first.
         assert_eq!(
             inversion_track(1),
             vec![
@@ -683,7 +672,7 @@ mod tests {
                 off(Channel::Ch1, 64, 67),
             ]
         );
-        // inv 2: 0_2_4 → 7_9_4 → C5 E5 G4.
+        // inv 2: 0_4_7 → 12_16_7 → C5 E5 G4.
         assert_eq!(
             inversion_track(2),
             vec![
@@ -696,7 +685,7 @@ mod tests {
                 off(Channel::Ch1, 64, 67),
             ]
         );
-        // inv 3: 0_2_4 → 7_9_11 → C5 E5 G5.
+        // inv 3: 0_4_7 → 12_16_19 → C5 E5 G5.
         assert_eq!(
             inversion_track(3),
             vec![
@@ -714,7 +703,7 @@ mod tests {
     #[test]
     fn negative_inversion_moves_the_highest_tone_down() {
         // Negative counts move the highest tone an octave down instead.
-        // inv -1: 0_2_4 → 0_2_-3 → C4 E4 G3.
+        // inv -1: 0_4_7 → 0_4_-5 → C4 E4 G3.
         assert_eq!(
             inversion_track(-1),
             vec![
@@ -727,7 +716,7 @@ mod tests {
                 off(Channel::Ch1, 64, 55),
             ]
         );
-        // inv -2: 0_2_4 → 0_-5_-3 → C4 E3 G3.
+        // inv -2: 0_4_7 → 0_-8_-5 → C4 E3 G3.
         assert_eq!(
             inversion_track(-2),
             vec![
@@ -743,14 +732,14 @@ mod tests {
     }
 
     #[test]
-    fn inversion_octave_is_the_scale_length() {
-        // One inversion step is `scale.len()` degrees — exactly 12 semitones
-        // for any scale. Under pentatonic 02479 (5 degrees) the root still
-        // moves a true octave up: C4 → C5.
+    fn inversion_octave_is_always_twelve_semitones() {
+        // One inversion step is 12 semitones for any scale — under
+        // pentatonic 02479 (5 degrees) the root still moves a true octave
+        // up: C4 → C5.
         let midi = compile(
             &parse(
                 "PUSH Scale 02479\n\
-                 PUSH Chord 0_2\n\
+                 PUSH Chord 0_4\n\
                  PUSH Inversion 1\n\
                  PLAY 0\n\
                  POP Inversion\n\
@@ -763,7 +752,7 @@ mod tests {
             midi.tracks[0],
             vec![
                 tempo(0, 600_000),
-                // Degree 5 = C5 (the moved root), degree 2 = E4.
+                // The moved root (C5) and the third (E4).
                 on(Channel::Ch1, 0, 72),
                 on(Channel::Ch1, 0, 64),
                 off(Channel::Ch1, 64, 72),
@@ -778,7 +767,7 @@ mod tests {
         // the plain chord again.
         let midi = compile(
             &parse(
-                "PUSH Chord 0_2_4\n\
+                "PUSH Chord 0_4_7\n\
                  PUSH Inversion 1\n\
                  PLAY 0\n\
                  POP Inversion\n\
@@ -815,7 +804,7 @@ mod tests {
         // through the same inverted chord.
         let midi = compile(
             &parse(
-                "PUSH Chord 0_2_4\n\
+                "PUSH Chord 0_4_7\n\
                  PUSH Inversion 1\n\
                  PLAY 0 2\n\
                  POP Inversion\n\
@@ -827,19 +816,19 @@ mod tests {
             midi.tracks[0],
             vec![
                 tempo(0, 600_000),
-                // Note 0 (C4) + inverted tones 7_2_4 → C5 E4 G4.
+                // Note 0 (C4) + inverted tones 12_4_7 → C5 E4 G4.
                 on(Channel::Ch1, 0, 72),
                 on(Channel::Ch1, 0, 64),
                 on(Channel::Ch1, 0, 67),
                 off(Channel::Ch1, 64, 72),
                 off(Channel::Ch1, 64, 64),
                 off(Channel::Ch1, 64, 67),
-                // Note 2 (E4) + inverted tones 7_2_4 → E5 G4 B4.
+                // Note 2 (E4) + inverted tones 12_4_7 → E5 G#4 B4.
                 on(Channel::Ch1, 64, 76),
-                on(Channel::Ch1, 64, 67),
+                on(Channel::Ch1, 64, 68),
                 on(Channel::Ch1, 64, 71),
                 off(Channel::Ch1, 128, 76),
-                off(Channel::Ch1, 128, 67),
+                off(Channel::Ch1, 128, 68),
                 off(Channel::Ch1, 128, 71),
             ]
         );
@@ -854,7 +843,7 @@ mod tests {
             midi.tracks[0],
             vec![
                 tempo(0, 600_000),
-                // Degree 14 = C6 under a 7-degree scale.
+                // Two octaves (24 semitones) above C4.
                 on(Channel::Ch1, 0, 84),
                 off(Channel::Ch1, 64, 84),
             ]

@@ -54,10 +54,7 @@ impl Stack {
     pub fn default_value(self) -> Value {
         match self {
             Stack::Scale => Value::Scale(Scale::default()),
-            Stack::Chord => Value::Chord(vec![Note {
-                degree: 0,
-                accidental: 0,
-            }]),
+            Stack::Chord => Value::Chord(vec![0]),
             Stack::Inversion => Value::Inversion(0),
             Stack::Tonic => Value::Tonic(0),
             Stack::Octave => Value::Octave(4),
@@ -171,10 +168,11 @@ impl Default for Scale {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Scale(Scale),
-    /// Chord tones as 0-based root-relative offsets (see [`Note`]); every
-    /// played note is expanded into these tones when rendered. The default
+    /// Chord tones as root-relative semitone offsets: every played note is
+    /// rendered through the scale (the root) and then expanded into these
+    /// constant intervals, independent of the current scale. The default
     /// is the root alone (`0`): expansion is the identity.
-    Chord(Vec<Note>),
+    Chord(Vec<i16>),
     /// Chord inversion count (signed decimal in MIL text): when rendering,
     /// the lowest chord tone moves an octave up this many times (negative
     /// counts move the highest tone an octave down). The default 0 leaves
@@ -203,9 +201,9 @@ impl Value {
         }
     }
 
-    pub fn as_chord(&self) -> Option<&[Note]> {
+    pub fn as_chord(&self) -> Option<&[i16]> {
         match self {
-            Value::Chord(notes) => Some(notes),
+            Value::Chord(tones) => Some(tones),
             _ => None,
         }
     }
@@ -270,8 +268,9 @@ impl Value {
 /// positive degrees down by one and keeps negative ones.
 ///
 /// In a [`PlayEvent::Notes`] the degree is the absolute scale index of the
-/// note; in a [`Value::Chord`] the tones are root-relative *offsets*
-/// (root = `0`) that the MIL → MIDI renderer adds to every played note.
+/// note. Chord tones (in a [`Value::Chord`]) are not [`Note`]s: they are
+/// root-relative semitone offsets the MIL → MIDI renderer adds to the
+/// semitones of every played note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Note {
     /// 0-based scale index (MUL notes are 1-based; see [`Scale::note_semitones`]).
@@ -337,13 +336,7 @@ mod tests {
     fn stack_defaults_match_spec() {
         assert_eq!(Scale::default().to_hex(), "024579B");
         assert_eq!(Stack::Scale.default_value(), Value::Scale(Scale::default()));
-        assert_eq!(
-            Stack::Chord.default_value(),
-            Value::Chord(vec![Note {
-                degree: 0,
-                accidental: 0
-            }])
-        );
+        assert_eq!(Stack::Chord.default_value(), Value::Chord(vec![0]));
         assert_eq!(Stack::Inversion.default_value(), Value::Inversion(0));
         assert_eq!(Stack::Tonic.default_value(), Value::Tonic(0));
         assert_eq!(Stack::Octave.default_value(), Value::Octave(4));

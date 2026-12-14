@@ -2,19 +2,19 @@ PUSH Tonic 0
 PUSH Octave 4
 PUSH Scale 023578B
 PUSH Duration 64
-PUSH Chord 0_2b_4_6b
+PUSH Chord 0_3_7_10
 PLAY 0
 POP Chord
-PUSH Chord 0_2_4_6b_8#
+PUSH Chord 0_4_7_10_15
 PLAY 3
 POP Chord
-PUSH Chord 0_3_4
+PUSH Chord 0_5_7
 PLAY 4
 POP Chord
-PUSH Chord 0_2b_4_6b
+PUSH Chord 0_3_7_10
 PLAY 0
 POP Chord
-PUSH Chord 0_2_4
+PUSH Chord 0_4_7
 PLAY 0
 POP Chord
 POP Duration
