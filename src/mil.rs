@@ -67,66 +67,78 @@ impl Stack {
 }
 
 /// A scale: the semitone offsets of the scale degrees from the tonic, stored
-/// as hex digit values (`0`–`B`, i.e. 0–11 semitones). The default MIL scale
-/// is ionian `024579B`.
+/// as signed decimals in a `_`-joined spec like `0_2_4_5_7_9_11` — the same
+/// chord-like notation as [`Value::Chord`]. The default MIL scale is ionian
+/// `0_2_4_5_7_9_11`.
 ///
-/// A scale stays within one octave: digits `C`–`F` (12–15 semitones) would
-/// span the octave and are rejected (roadmap.md). Note wrapping handles the
-/// octaves — degrees past the scale length pick notes from the next octave,
-/// negative degrees from the preceding ones (see [`Scale::note_semitones`]).
+/// A scale may span more than one octave (roadmap.md): offsets of 12 or more
+/// are valid, so a scale can list every tone of a wider range. Note wrapping
+/// still handles the octaves for degrees past the scale — each full cycle of
+/// the scale length adds an octave (12 semitones), negative degrees pick
+/// notes from the preceding cycles (see [`Scale::note_semitones`]).
 ///
 /// The scale length is not required to be 7: note wrapping uses the scale
 /// length (see the DECISION in plan.md), so differently sized scales are
 /// supported.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Scale(Vec<u8>);
+pub struct Scale(Vec<i16>);
 
 impl Scale {
-    /// Create a scale from hex digit values. Returns `None` for an empty
-    /// scale (note math would divide by zero) or for a digit of `C`–`F`
-    /// (12–15 semitones): a scale only contains notes `0`–`B` and never
-    /// spans octaves.
-    pub fn new(digits: Vec<u8>) -> Option<Scale> {
-        (!digits.is_empty() && digits.iter().all(|&d| d < 12)).then_some(Scale(digits))
+    /// Create a scale from root-relative semitone offsets. Returns `None`
+    /// only for an empty scale (note math would divide by zero); any
+    /// non-empty list of signed offsets is a valid scale.
+    pub fn new(offsets: Vec<i16>) -> Option<Scale> {
+        (!offsets.is_empty()).then_some(Scale(offsets))
     }
 
-    /// Parse a scale from hex text like `024579B` (digits case-insensitive).
-    pub fn from_hex(text: &str) -> Option<Scale> {
-        text.chars()
-            .map(|c| c.to_digit(16).map(|d| d as u8))
-            .collect::<Option<Vec<u8>>>()
-            .and_then(Scale::new)
+    /// Parse a scale from `_`-joined spec text like `0_2_4_5_7_9_11`: each
+    /// `_`-separated part is a signed decimal semitone offset (the same
+    /// notation as a chord spec).
+    pub fn from_spec(text: &str) -> Option<Scale> {
+        let offsets: Option<Vec<i16>> = text
+            .split('_')
+            .map(|part| {
+                let (negative, digits) = match part.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, part),
+                };
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let magnitude: i32 = digits.parse().ok()?;
+                let signed = if negative { -magnitude } else { magnitude };
+                i16::try_from(signed).ok()
+            })
+            .collect();
+        offsets.and_then(Scale::new)
     }
 
-    /// The scale's digits as hex digit values.
-    pub fn digits(&self) -> &[u8] {
+    /// The scale's offsets as root-relative semitones.
+    pub fn offsets(&self) -> &[i16] {
         &self.0
     }
 
-    /// Number of digits (the scale length).
+    /// Number of offsets (the scale length).
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Whether the scale has no digits. Always false for valid scales.
+    /// Whether the scale has no offsets. Always false for valid scales.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Canonical hex text, e.g. `024579B`.
-    pub fn to_hex(&self) -> String {
+    /// Canonical spec text, e.g. `0_2_4_5_7_9_11`.
+    pub fn to_spec(&self) -> String {
         self.0
             .iter()
-            .map(|d| {
-                char::from_digit(u32::from(*d), 16)
-                    .unwrap()
-                    .to_ascii_uppercase()
-            })
-            .collect()
+            .map(|offset| offset.to_string())
+            .collect::<Vec<_>>()
+            .join("_")
     }
 
     /// Semitone offset of the scale degree at `index` (no wrapping).
-    pub fn semitone(&self, index: usize) -> u8 {
+    pub fn semitone(&self, index: usize) -> i16 {
         self.0[index]
     }
 
@@ -145,6 +157,10 @@ impl Scale {
     /// preceding octaves (`-1` in C4 major is B3). Euclidean division keeps
     /// the index in bounds even for negative degrees.
     ///
+    /// A scale may span more than one octave (offsets of 12 or more are
+    /// exact semitones, listed as-is); wrapping still adds 12 per full
+    /// cycle of the scale length.
+    ///
     /// The result is semitones above the lowest C, per SPEC (middle C = 48 at
     /// defaults). MIDI output adds 12 so that Octave 4 = middle C = MIDI 60
     /// (decided in Step 2, see plan.md). Only pathological inputs (e.g. a low
@@ -158,7 +174,7 @@ impl Scale {
 }
 
 impl Default for Scale {
-    /// Ionian/major: `024579B`.
+    /// Ionian/major: `0_2_4_5_7_9_11`.
     fn default() -> Scale {
         Scale(vec![0, 2, 4, 5, 7, 9, 11])
     }
@@ -334,7 +350,7 @@ mod tests {
 
     #[test]
     fn stack_defaults_match_spec() {
-        assert_eq!(Scale::default().to_hex(), "024579B");
+        assert_eq!(Scale::default().to_spec(), "0_2_4_5_7_9_11");
         assert_eq!(Stack::Scale.default_value(), Value::Scale(Scale::default()));
         assert_eq!(Stack::Chord.default_value(), Value::Chord(vec![0]));
         assert_eq!(Stack::Inversion.default_value(), Value::Inversion(0));
@@ -377,26 +393,32 @@ mod tests {
     }
 
     #[test]
-    fn scale_hex_round_trip() {
-        assert_eq!(Scale::from_hex("023579A").unwrap().to_hex(), "023579A");
-        assert_eq!(Scale::from_hex("024579b").unwrap(), Scale::default());
-        assert!(Scale::from_hex("").is_none());
-        assert!(Scale::from_hex("0G4").is_none());
+    fn scale_spec_round_trip() {
+        assert_eq!(
+            Scale::from_spec("0_2_3_5_7_9_10").unwrap().to_spec(),
+            "0_2_3_5_7_9_10"
+        );
+        assert_eq!(Scale::from_spec("0_2_4_5_7_9_11").unwrap(), Scale::default());
+        assert!(Scale::from_spec("").is_none());
+        assert!(Scale::from_spec("0G4").is_none());
+        assert!(Scale::from_spec("0_2_b").is_none());
         assert!(Scale::new(vec![]).is_none());
     }
 
     #[test]
-    fn scales_only_contain_notes_0_to_b() {
-        // A scale stays within one octave: digits C–F (12–15 semitones)
-        // would span the octave and are rejected (roadmap.md). The
-        // 12-digit chromatic scale is the widest valid scale.
-        assert!(Scale::from_hex("0123456789AB").is_some());
-        assert!(Scale::from_hex("0123456789ABCDEF").is_none());
-        assert!(Scale::from_hex("0C").is_none());
-        assert!(Scale::from_hex("0C4").is_none());
-        assert!(Scale::new(vec![0, 11]).is_some());
-        assert!(Scale::new(vec![12]).is_none());
-        assert!(Scale::new(vec![0, 15]).is_none());
+    fn scales_may_span_octaves() {
+        // Offsets of 12 or more are valid semitone offsets (roadmap.md:
+        // the one-octave limitation is gone); the chromatic scale is the
+        // 12-offset form.
+        assert!(Scale::from_spec("0_1_2_3_4_5_6_7_8_9_10_11").is_some());
+        assert!(Scale::from_spec("0_2_4_7_9_12_16_19").is_some());
+        assert!(Scale::from_spec("0_12").is_some());
+        assert!(Scale::new(vec![12]).is_some());
+        assert!(Scale::new(vec![0, 15]).is_some());
+        // Negative offsets (tones below the tonic) are valid too.
+        assert!(Scale::from_spec("-3_-1_0").is_some());
+        // The spec must fit i16.
+        assert!(Scale::from_spec("0_32768").is_none());
     }
 
     #[test]
@@ -427,8 +449,8 @@ mod tests {
         assert_eq!(scale.note_semitones(9, 0, 0, 4), 64);
         assert_eq!(scale.note_semitones(10, 0, 0, 4), 65);
 
-        // A 3-digit scale wraps with its own length, not 7.
-        let scale = Scale::from_hex("047").unwrap();
+        // A 3-offset scale wraps with its own length, not 7.
+        let scale = Scale::from_spec("0_4_7").unwrap();
         assert_eq!(scale.note_semitones(0, 0, 0, 4), 48);
         assert_eq!(scale.note_semitones(3, 0, 0, 4), 60);
         assert_eq!(scale.note_semitones(4, 0, 0, 4), 64);

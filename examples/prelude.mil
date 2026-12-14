@@ -1,6 +1,6 @@
 PUSH Tonic 0
 PUSH Octave 4
-PUSH Scale 023578B
+PUSH Scale 0_2_3_5_7_8_11
 PUSH Duration 64
 PUSH Chord 0_3_7_10
 PLAY 0

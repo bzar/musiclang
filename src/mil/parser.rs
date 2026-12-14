@@ -6,21 +6,22 @@
 //! program    := statement*
 //! statement  := "PUSH" ws stack value | "POP" ws stack
 //!             | "PLAY" ws play_event+ | "SYNC" ws track+
-//! value      := Scale: hexdigits | Tonic: hexnumber | Chord: tone ("_" tone)*
-//!             | Inversion: ["-"] decimal | other stacks: decimal
+//! value      := Scale: tone ("_" tone)* | Chord: tone ("_" tone)*
+//!             | Tonic: hexnumber | Inversion: ["-"] decimal
+//!             | other stacks: decimal
 //! play_event := pause | note ("_" note)*
 //! pause      := "-" not followed by a digit
 //! note       := ["-"] decimal ("#" | "b")*
 //! tone       := ["-"] decimal
 //! ```
 //!
-//! Scale and Tonic values are hexadecimal in MIL text (see SPEC.md); the
-//! other stacks take decimal values, except Chord, which takes a `_`-joined
-//! list of root-relative semitone offsets (signed decimals: `0` is the root,
-//! `0_4_7` a major triad). Note degrees are signed scale indices: `0` is the
-//! tonic, and negative indices pick notes from the preceding octaves (`-1`
-//! is the note before the tonic). Scale digits are `0`–`B`: a scale stays
-//! within one octave.
+//! Tonic values are hexadecimal in MIL text (see SPEC.md); the other stacks
+//! take decimal values, except Scale and Chord, which take `_`-joined lists
+//! of root-relative semitone offsets (signed decimals: `0` is the root,
+//! `0_4_7` a major triad, `0_2_4_5_7_9_11` the major scale). Note degrees
+//! are signed scale indices: `0` is the tonic, and negative indices pick
+//! notes from the preceding octaves (`-1` is the note before the tonic).
+//! Scale offsets may span more than one octave (roadmap.md).
 
 use nom::{
     IResult, Parser,
@@ -130,12 +131,14 @@ fn stack_name(input: &str) -> IResult<&str, Stack> {
     .parse(input)
 }
 
-/// Value parser for a given stack. Scale and Tonic are hexadecimal in MIL
-/// text; Chord takes a `_`-joined list of signed semitone offsets; Inversion
+/// Value parser for a given stack. Tonic is hexadecimal in MIL text; Scale
+/// and Chord take a `_`-joined list of signed semitone offsets; Inversion
 /// takes a signed decimal count; the other stacks take decimal values.
 fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
     move |input: &str| match stack {
-        Stack::Scale => map_res(hex_digits, scale_value).parse(input),
+        Stack::Scale => separated_list1(tag("_"), chord_tone)
+            .map(scale_value)
+            .parse(input),
         Stack::Chord => separated_list1(tag("_"), chord_tone)
             .map(Value::Chord)
             .parse(input),
@@ -233,10 +236,10 @@ where
     text.parse::<T>().map_err(|e| e.to_string())
 }
 
-fn scale_value(text: &str) -> Result<Value, String> {
-    Scale::from_hex(text).map(Value::Scale).ok_or_else(|| {
-        "scale must have at least one digit, each 0-B (a scale stays within one octave)".to_string()
-    })
+fn scale_value(tones: Vec<i16>) -> Value {
+    Scale::new(tones)
+        .map(Value::Scale)
+        .expect("a `_`-joined list has at least one tone")
 }
 
 fn hex_tonic_value(text: &str) -> Result<Value, String> {
@@ -269,7 +272,7 @@ mod tests {
     }
 
     const DORIAN_MIL: &str = "\
-PUSH Scale 023579A
+PUSH Scale 0_2_3_5_7_9_10
 PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
@@ -287,7 +290,7 @@ POP Scale
 
     const G_MAJOR_MIL: &str = "\
 PUSH Tonic 7
-PUSH Scale 024579B
+PUSH Scale 0_2_4_5_7_9_11
 PLAY 0 2 4
 POP Scale
 POP Tonic
@@ -317,7 +320,7 @@ SYNC 0 1 2 3
             &[
                 Statement::Push(
                     Stack::Scale,
-                    Value::Scale(Scale::from_hex("023579A").unwrap())
+                    Value::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())
                 ),
                 Statement::Push(Stack::Tonic, Value::Tonic(5)),
                 Statement::Push(Stack::Octave, Value::Octave(5)),
@@ -463,18 +466,23 @@ SYNC 0 1 2 3
     }
 
     #[test]
-    fn rejects_scales_that_span_octaves() {
-        // Scale digits are 0-B: C-F (12-15 semitones) would span the octave.
-        assert!(parse("PUSH Scale 0123456789AB\n").is_ok());
-        assert!(parse("PUSH Scale 0123456789ABCDEF\n").is_err());
-        assert!(parse("PUSH Scale 0C4\n").is_err());
-        assert!(parse("PUSH Scale 0C\n").is_err());
+    fn scales_may_span_octaves() {
+        // Scale offsets are exact semitones and may span more than one
+        // octave (roadmap.md); the 12-offset chromatic scale is included.
+        assert!(parse("PUSH Scale 0_1_2_3_4_5_6_7_8_9_10_11\n").is_ok());
+        assert!(parse("PUSH Scale 0_2_4_7_9_12_16_19\n").is_ok());
+        assert!(parse("PUSH Scale -3_-1_0\n").is_ok());
+        // The spec is `_`-joined like a chord's: a bare hex word is gone.
+        assert!(parse("PUSH Scale 023579A\n").is_err());
         assert!(parse("PUSH Scale F\n").is_err());
+        assert!(parse("PUSH Scale\n").is_err());
+        // The offsets must fit i16.
+        assert!(parse("PUSH Scale 0_32768\n").is_err());
     }
 
     #[test]
-    fn parses_tonic_and_scale_as_hex() {
-        let mil = parse("PUSH Tonic A\nPUSH Tonic B\nPUSH Scale 023579a\n").unwrap();
+    fn parses_tonic_as_hex_and_scale_as_spec() {
+        let mil = parse("PUSH Tonic A\nPUSH Tonic B\nPUSH Scale 0_2_3_5_7_9_10\n").unwrap();
         assert_eq!(
             mil.statements(),
             &[
@@ -482,7 +490,7 @@ SYNC 0 1 2 3
                 Statement::Push(Stack::Tonic, Value::Tonic(11)),
                 Statement::Push(
                     Stack::Scale,
-                    Value::Scale(Scale::from_hex("023579A").unwrap())
+                    Value::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())
                 ),
             ]
         );

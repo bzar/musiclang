@@ -11,7 +11,7 @@
 //!
 //! - **New scales / chord qualities**: add a `let` line to the built-in
 //!   prelude (`src/mul/prelude.mul`) over the `Scale` and `Chord` primitives
-//!   — e.g. `let alt a = Scale 013468A a` or `let m7 a = Chord 0_3_7_10 a`.
+//!   — e.g. `let alt a = Scale 0_1_3_4_6_8_10 a` or `let m7 a = Chord 0_3_7_10 a`.
 //!   The vocabulary is pure prelude sugar; the base language has no scale or
 //!   chord tables.
 //! - **New context expressions** (tempo-like settings): add a variant to
@@ -19,10 +19,10 @@
 //! - **New expression forms**: add a variant to [`Expr`].
 //!
 //! The AST is *semantic*: surface forms such as scale names (`dorian`) and
-//! pitch names (`C4`) are resolved to values (hex scales, semitone tonics) as
-//! they are built, so the compiler works with resolved data rather than
-//! strings. Chord specs are resolved too: they are plain semitone offsets
-//! above the root, so `--ast` dumps stay readable.
+//! pitch names (`C4`) are resolved to values (semitone scales, semitone
+//! tonics) as they are built, so the compiler works with resolved data
+//! rather than strings. Chord specs are resolved too: they are plain semitone
+//! offsets above the root, so `--ast` dumps stay readable.
 
 use crate::mil::Scale;
 
@@ -375,7 +375,7 @@ mod tests {
             ctx(vec![Push::Duration(Duration::new(1, 2))], note(1)),
         ]);
         let expr = ctx(
-            vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
+            vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())],
             ctx(
                 vec![Push::Tonic(5), Push::Octave(5)],
                 ctx(
@@ -391,7 +391,7 @@ mod tests {
         };
         assert_eq!(
             outer.pushes,
-            vec![Push::Scale(Scale::from_hex("023579A").unwrap())]
+            vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())]
         );
 
         let Expr::Context(tonic) = &*outer.inner else {

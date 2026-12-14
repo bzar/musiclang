@@ -738,7 +738,7 @@ mod tests {
         // up: C4 → C5.
         let midi = compile(
             &parse(
-                "PUSH Scale 02479\n\
+                "PUSH Scale 0_2_4_7_9\n\
                  PUSH Chord 0_4\n\
                  PUSH Inversion 1\n\
                  PLAY 0\n\
@@ -974,11 +974,11 @@ mod tests {
 
     #[test]
     fn pentatonic_degrees_wrap_over_the_scale_length() {
-        // The MIL that `Scale 02479 { 1 2 3 4 5 6 }` compiles to (Step 2 of
+        // The MIL that `Scale 0_2_4_7_9 { 1 2 3 4 5 6 }` compiles to (Step 2 of
         // functions-plan.md): MUL degree 6 (MIL degree 5) wraps over the
         // 5-note scale — the tonic an octave up — instead of running off its
-        // end. The scale digits are 0 2 4 7 9 semitones above the tonic.
-        let midi = compile(&parse("PUSH Scale 02479\nPLAY 0 1 2 3 4 5\nPOP Scale\n").unwrap());
+        // end. The scale offsets are 0 2 4 7 9 semitones above the tonic.
+        let midi = compile(&parse("PUSH Scale 0_2_4_7_9\nPLAY 0 1 2 3 4 5\nPOP Scale\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![

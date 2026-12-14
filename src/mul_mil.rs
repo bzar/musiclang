@@ -237,7 +237,7 @@ dorian F5 tempo 60 1/4 {
         assert_eq!(
             text,
             "\
-PUSH Scale 023579A
+PUSH Scale 0_2_3_5_7_9_10
 PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
@@ -268,7 +268,7 @@ G major {
             text,
             "\
 PUSH Tonic 7
-PUSH Scale 024579B
+PUSH Scale 0_2_4_5_7_9_11
 PLAY 0 2 4
 POP Scale
 POP Tonic
@@ -397,40 +397,54 @@ SYNC 0 1 2 3
 
     #[test]
     fn golden_scale_matches_the_named_scale() {
-        // `Scale 023579A { 1 3 5 }` is byte-identical to `dorian { 1 3 5 }`.
+        // `Scale 0_2_3_5_7_9_10 { 1 3 5 }` is byte-identical to `dorian { 1 3 5 }`.
         assert_eq!(
-            compile_to_text("Scale 023579A { 1 3 5 }"),
+            compile_to_text("Scale 0_2_3_5_7_9_10 { 1 3 5 }"),
             compile_to_text("dorian { 1 3 5 }")
         );
         assert_eq!(
-            compile_to_text("Scale 023579A { 1 3 5 }"),
-            "PUSH Scale 023579A\nPLAY 0 2 4\nPOP Scale\n"
+            compile_to_text("Scale 0_2_3_5_7_9_10 { 1 3 5 }"),
+            "PUSH Scale 0_2_3_5_7_9_10\nPLAY 0 2 4\nPOP Scale\n"
         );
     }
 
     #[test]
     fn golden_scale_spec_edge_forms() {
-        // Pentatonic: variable-length scales work (Scale is a digit vector).
+        // Pentatonic: variable-length scales work (Scale is an offset vector).
         assert_eq!(
-            compile_to_text("Scale 02479 { 1 2 3 4 5 6 }"),
-            "PUSH Scale 02479\nPLAY 0 1 2 3 4 5\nPOP Scale\n"
+            compile_to_text("Scale 0_2_4_7_9 { 1 2 3 4 5 6 }"),
+            "PUSH Scale 0_2_4_7_9\nPLAY 0 1 2 3 4 5\nPOP Scale\n"
         );
-        // Chromatic spec: 12 digits (0–B), the widest scale within one octave.
+        // Chromatic spec: the 12 offsets 0-11.
         assert_eq!(
-            compile_to_text("Scale 0123456789AB 1"),
-            "PUSH Scale 0123456789AB\nPLAY 0\nPOP Scale\n"
+            compile_to_text("Scale 0_1_2_3_4_5_6_7_8_9_10_11 1"),
+            "PUSH Scale 0_1_2_3_4_5_6_7_8_9_10_11\nPLAY 0\nPOP Scale\n"
         );
     }
 
     #[test]
-    fn scale_digits_must_stay_within_one_octave() {
-        // Digits C–F (12–15 semitones) would span the octave: rejected.
-        // The prelude's chromatic scale is the 12-digit form.
-        assert!(parse_with_prelude("Scale 0123456789ABCDEF 1").is_err());
-        assert!(parse_with_prelude("Scale 0C 1").is_err());
+    fn scales_may_span_octaves() {
+        // Offsets of 12 or more are valid semitone offsets (roadmap.md:
+        // the one-octave limitation is gone); a scale may list every tone
+        // of a wider range. The prelude keeps its one-octave scales.
+        assert_eq!(
+            compile_to_text("Scale 0_2_4_7_9_12_16_19 { 1 2 3 4 5 6 7 }"),
+            "PUSH Scale 0_2_4_7_9_12_16_19\nPLAY 0 1 2 3 4 5 6\nPOP Scale\n"
+        );
+        assert_eq!(
+            compile_to_text("Scale 0_12 1"),
+            "PUSH Scale 0_12\nPLAY 0\nPOP Scale\n"
+        );
+        // Negative offsets (tones below the tonic) are valid too.
+        assert_eq!(
+            compile_to_text("Scale -3_-1_0 1"),
+            "PUSH Scale -3_-1_0\nPLAY 0\nPOP Scale\n"
+        );
+        // The offsets must still fit i16.
+        assert!(parse_with_prelude("Scale 0_32768 1").is_err());
         assert_eq!(
             compile_to_text("chromatic 1"),
-            "PUSH Scale 0123456789AB\nPLAY 0\nPOP Scale\n"
+            "PUSH Scale 0_1_2_3_4_5_6_7_8_9_10_11\nPLAY 0\nPOP Scale\n"
         );
     }
 
@@ -450,8 +464,8 @@ SYNC 0 1 2 3
         );
         // Scales work the same way.
         assert_eq!(
-            compile_to_text("let penta a = Scale 02479 a\npenta 1"),
-            compile_to_text("Scale 02479 1")
+            compile_to_text("let penta a = Scale 0_2_4_7_9 a\npenta 1"),
+            compile_to_text("Scale 0_2_4_7_9 1")
         );
     }
 
@@ -472,7 +486,7 @@ SYNC 0 1 2 3
         // `harmonic-minor { 1 2 3 }` via the prelude: a scale push context.
         assert_eq!(
             compile_to_text("harmonic-minor { 1 2 3 }"),
-            "PUSH Scale 023578B\nPLAY 0 1 2\nPOP Scale\n"
+            "PUSH Scale 0_2_3_5_7_8_11\nPLAY 0 1 2\nPOP Scale\n"
         );
     }
 
@@ -489,7 +503,7 @@ SYNC 0 1 2 3
         assert_eq!(compile_to_text("m 2"), compile_to_text("Chord 0_3_7 2"));
         assert_eq!(
             compile_to_text("dorian 1"),
-            compile_to_text("Scale 023579A 1")
+            compile_to_text("Scale 0_2_3_5_7_9_10 1")
         );
         assert_eq!(
             compile_to_text("M 1"),
@@ -528,7 +542,7 @@ SYNC 0 1 2 3
         );
         assert_eq!(
             compile_to_text("locrian-#2 1"),
-            "PUSH Scale 023568A\nPLAY 0\nPOP Scale\n"
+            "PUSH Scale 0_2_3_5_6_8_10\nPLAY 0\nPOP Scale\n"
         );
     }
 
@@ -700,7 +714,7 @@ SYNC 0 1 2 3
         // context (the chord is pushed first, popped last).
         assert_eq!(
             compile_to_text("M dorian 1"),
-            "PUSH Chord 0_4_7\nPUSH Scale 023579A\nPLAY 0\nPOP Scale\nPOP Chord\n"
+            "PUSH Chord 0_4_7\nPUSH Scale 0_2_3_5_7_9_10\nPLAY 0\nPOP Scale\nPOP Chord\n"
         );
     }
 
@@ -1010,7 +1024,7 @@ SYNC 0 1 2
             "let f a = M [ 1 2 ]\nf 1",
             "let f a = tempo 60 1/4 a\nf { 1 2 3 }",
             // `Scale`/`Chord` heads (functions-plan.md Step 2).
-            "Scale 02479 { 1 2 3 }",
+            "Scale 0_2_4_7_9 { 1 2 3 }",
             "Chord 0_3_7_10 { 1 - 5 }",
             "let my7 a = Chord 0_3_7_10 a\nmy7 { 1 4 5 1 }",
             // Degree constants (functions-plan.md Step 4).

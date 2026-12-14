@@ -561,7 +561,8 @@ fn word<'a>(input: &'a str) -> PResult<'a, &'a str> {
 enum WordKind {
     Note(NoteTok),
     ChordNotes(Vec<NoteTok>),
-    /// `Scale` — the hex spec word follows (Step 2 of functions-plan.md).
+    /// `Scale` — the `_`-joined semitone spec word follows (Step 2 of
+    /// functions-plan.md; chord-like notation, roadmap.md).
     Scale,
     /// `Chord` — the `_`-joined semitone spec word follows.
     ChordSpec,
@@ -789,9 +790,9 @@ fn parse_note(w: &str) -> Option<NoteTok> {
     Some(NoteTok { degree, accidental })
 }
 
-/// Read the hex spec word after `Scale` and validate it with
-/// [`Scale::from_hex`] (case-insensitive, any length >= 1; Step 2 of
-/// functions-plan.md). The error points at the spec word.
+/// Read the `_`-joined semitone spec word after `Scale` and validate it with
+/// [`Scale::from_spec`] (any non-empty length; the same chord-like notation
+/// as `Chord`'s spec — see roadmap.md). The error points at the spec word.
 fn scale_spec<'a>(input: &'a str) -> PResult<'a, Scale> {
     let spec_start = skip_ws(input);
     let (input, spec) = match word(spec_start) {
@@ -799,15 +800,15 @@ fn scale_spec<'a>(input: &'a str) -> PResult<'a, Scale> {
         Err(_) => {
             return Err(nom::Err::Failure(MulErr::new(
                 spec_start,
-                "`Scale` expects a hex spec",
+                "`Scale` expects a semitone spec",
             )));
         }
     };
-    match Scale::from_hex(spec) {
+    match Scale::from_spec(spec) {
         Some(scale) => Ok((input, scale)),
         None => Err(nom::Err::Failure(MulErr::new(
             spec_start,
-            format!("invalid hex scale spec `{spec}`"),
+            format!("invalid scale spec `{spec}`"),
         ))),
     }
 }
@@ -1054,12 +1055,12 @@ mod tests {
     #[test]
     fn parses_a_scale_wrapping_a_sequence() {
         // dorian { 1 3 5 } — `dorian` is a prelude definition over
-        // `Scale 023579A`, desugaring to a scale-push context.
+        // `Scale 0_2_3_5_7_9_10`, desugaring to a scale-push context.
         let mul = parse_with_prelude("dorian { 1 3 5 }").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])),
             })]
         );
@@ -1072,7 +1073,7 @@ mod tests {
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Scale(Scale::from_hex("024579B").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_spec("0_2_4_5_7_9_11").unwrap())],
                 inner: Box::new(note(1, 0)),
             })]
         );
@@ -1188,7 +1189,7 @@ dorian F5 tempo 60 1/4 {
             }),
         ]);
         let expected = Expr::Context(Context {
-            pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
+            pushes: vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())],
             inner: Box::new(Expr::Context(Context {
                 pushes: vec![Push::Tonic(5), Push::Octave(5)],
                 inner: Box::new(Expr::Context(Context {
@@ -1215,7 +1216,7 @@ G major {
         let expected = Expr::Context(Context {
             pushes: vec![Push::Tonic(7)],
             inner: Box::new(Expr::Context(Context {
-                pushes: vec![Push::Scale(Scale::from_hex("024579B").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_spec("0_2_4_5_7_9_11").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)])),
             })),
         });
@@ -1306,7 +1307,7 @@ G major {
     fn rejects_a_head_with_no_argument() {
         // Built-in heads; prelude names error the same way (see
         // `prelude_heads_need_an_argument`).
-        assert!(parse("Scale 02479").is_err());
+        assert!(parse("Scale 0_2_4_7_9").is_err());
         assert!(parse("Chord 1_3").is_err());
         assert!(parse("1/4").is_err());
         assert!(parse("F5").is_err());
@@ -1381,7 +1382,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())],
                 inner: Box::new(chord(maj7_spec(), note(1, 0))),
             })]
         );
@@ -1394,7 +1395,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(3, 0)])),
             })]
         );
@@ -1440,7 +1441,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Sequence(vec![Expr::Context(Context {
-                pushes: vec![Push::Scale(Scale::from_hex("023579A").unwrap())],
+                pushes: vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())],
                 inner: Box::new(Expr::Sequence(vec![note(3, 0)])),
             })])]
         );
@@ -1701,7 +1702,7 @@ G major {
             parse_with_prelude("harmonic-minor { 1 2 3 }")
                 .unwrap()
                 .exprs(),
-            parse("Scale 023578B { 1 2 3 }").unwrap().exprs()
+            parse("Scale 0_2_3_5_7_8_11 { 1 2 3 }").unwrap().exprs()
         );
         // Degree constants are the chord definitions applied to their degree:
         // `I` ≡ `Chord 0_4_7 1`, `ii` ≡ `Chord 0_3_7 2`.
@@ -1741,7 +1742,7 @@ G major {
         // `dorian` desugars to the same AST as its `Scale` definition.
         assert_eq!(
             parse_with_prelude("dorian { 1 3 5 }").unwrap().exprs(),
-            parse("Scale 023579A { 1 3 5 }").unwrap().exprs()
+            parse("Scale 0_2_3_5_7_9_10 { 1 3 5 }").unwrap().exprs()
         );
     }
 
@@ -1750,7 +1751,7 @@ G major {
         // Redefining a prelude name is an error (functions-plan.md decision 6).
         let err = parse_with_prelude("let m7 = 1").unwrap_err();
         assert!(err.contains("already defined"), "{err}");
-        let err = parse_with_prelude("let dorian a = Scale 024579B a").unwrap_err();
+        let err = parse_with_prelude("let dorian a = Scale 0_2_4_5_7_9_11 a").unwrap_err();
         assert!(err.contains("already defined"), "{err}");
         // `parse` stays prelude-free: prelude-only names are unknown words.
         assert!(parse("m7 1").is_err());
@@ -1785,16 +1786,11 @@ G major {
     #[test]
     fn parses_a_scale_head_as_a_scale_context() {
         // `Scale` desugars at parse time to the same AST as the prelude's
-        // named scale.
-        let spec = parse("Scale 023579A { 1 3 5 }").unwrap();
+        // named scale: the spec is a `_`-joined list of semitone offsets
+        // (chord-like notation, roadmap.md).
+        let spec = parse("Scale 0_2_3_5_7_9_10 { 1 3 5 }").unwrap();
         let named = parse_with_prelude("dorian { 1 3 5 }").unwrap();
         assert_eq!(spec.exprs(), named.exprs());
-        // Hex digits are case-insensitive.
-        let lower = parse("Scale 023579a 1").unwrap();
-        assert_eq!(
-            lower.exprs(),
-            parse_with_prelude("dorian 1").unwrap().exprs()
-        );
     }
 
     #[test]
@@ -1816,16 +1812,18 @@ G major {
     #[test]
     fn scale_and_chord_heads_are_case_sensitive() {
         // Lowercase words are not the built-in heads.
-        assert!(parse("scale 024579B 1").is_err());
+        assert!(parse("scale 0_2_4_5_7_9_11 1").is_err());
         assert!(parse("chord 1_3 1").is_err());
     }
 
     #[test]
     fn rejects_bad_scale_and_chord_specs() {
-        assert!(parse("Scale xyz 1").is_err()); // bad hex
+        assert!(parse("Scale xyz 1").is_err()); // bad spec
+        assert!(parse("Scale 0_2_b 1").is_err()); // bad tone
         assert!(parse("Scale { 1 }").is_err()); // the spec is a raw word
         assert!(parse("Scale").is_err()); // missing spec
-        assert!(parse("Scale 02479").is_err()); // missing expression
+        assert!(parse("Scale 0_2_4_7_9").is_err()); // missing expression
+        assert!(parse("Scale 0_32768 1").is_err()); // i16 range
         assert!(parse("Chord 1_b 1").is_err()); // bad tone list
         assert!(parse("Chord 1_3").is_err()); // missing expression
     }
@@ -1833,7 +1831,7 @@ G major {
     #[test]
     fn scale_and_chord_errors_point_at_the_spec() {
         let err = parse("Scale xyz 1").unwrap_err();
-        assert!(err.contains("invalid hex scale spec `xyz`"), "{err}");
+        assert!(err.contains("invalid scale spec `xyz`"), "{err}");
         let err = parse("Chord 1_b 1").unwrap_err();
         assert!(err.contains("invalid chord spec `1_b`"), "{err}");
     }

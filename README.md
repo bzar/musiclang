@@ -70,9 +70,10 @@ usage error.
   N times (a negative N moves the highest tone down instead), so
   `M inv 1 1` plays the major triad in first inversion.
 - Context expressions push stack values around the following expression:
-  the general `Scale <hex> <expr>` primitive, scale names (`major`, `dorian`,
-  ...), pitch names (`F5` → Tonic + Octave), `tempo 60`, and durations
-  (`1/4`, `1/2` ... fractions of a whole note).
+  the general `Scale <spec> <expr>` primitive (a `_`-joined list of
+  root-relative semitone offsets, chord-like notation), scale names
+  (`major`, `dorian`, ...), pitch names (`F5` → Tonic + Octave), `tempo 60`,
+  and durations (`1/4`, `1/2` ... fractions of a whole note).
 - Top-level `let` items define constants and functions as parse-time sugar
   (`let m7 a = Chord 0_3_7_10 a`). The built-in prelude
   (`src/mul/prelude.mul`, always loaded for MUL inputs) uses them for the
@@ -84,12 +85,12 @@ Chord, Inversion, Tonic, Octave, Duration, Tempo, Instrument, Track) with
 defaults per SPEC.md:
 
 ```
-PUSH Scale 024579B   PUSH Tonic 5      set a stack value
-PUSH Chord 0_3_7     set the chord stack (semitone offsets; expands every played note)
-PUSH Inversion 1     re-voice the chord (lowest tone up an octave per count)
-POP Duration        pop a stack (defaults are never popped)
-PLAY 0_2b_4 - 7     play notes/pauses on the current track
-SYNC 0 1 2          sync track positions to their maximum
+PUSH Scale 0_2_4_5_7_9_11  PUSH Tonic 5   set a stack value (scales are `_`-joined semitone offsets)
+PUSH Chord 0_3_7            set the chord stack (semitone offsets; expands every played note)
+PUSH Inversion 1            re-voice the chord (lowest tone up an octave per count)
+POP Duration                pop a stack (defaults are never popped)
+PLAY 0_2b_4 - 7            play notes/pauses on the current track
+SYNC 0 1 2                 sync track positions to their maximum
 ```
 
 ## Examples

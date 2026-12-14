@@ -168,7 +168,7 @@ fn prelude_names_compile_end_to_end() {
 PUSH Chord 0_3_7_10
 PLAY 0 2 4
 POP Chord
-PUSH Scale 023578B
+PUSH Scale 0_2_3_5_7_8_11
 PLAY 0 1 2
 POP Scale
 "
@@ -243,14 +243,21 @@ POP Tonic
 }
 
 #[test]
-fn scales_spanning_octaves_are_rejected() {
-    // Scale digits are 0-B: a scale stays within one octave.
-    let ok = run(&["--to-mil"], b"Scale 0123456789AB 1\nchromatic 1\n");
+fn scale_specs_use_chord_like_offsets() {
+    // Scales are `_`-joined semitone offsets (roadmap.md: scale format
+    // remodeling); the one-octave limitation is gone, so offsets of 12 or
+    // more are valid too.
+    let ok = run(
+        &["--to-mil"],
+        b"Scale 0_1_2_3_4_5_6_7_8_9_10_11 1\nchromatic 1\nScale 0_2_4_7_9_12 1\n",
+    );
     assert!(ok.success, "stderr: {}", ok.stderr);
-    let bad = run(&["--to-mil"], b"Scale 0123456789ABCDEF 1\n");
+    assert!(ok.stdout_str().contains("PUSH Scale 0_2_4_7_9_12"));
+    // A malformed spec is still rejected.
+    let bad = run(&["--to-mil"], b"Scale 0_2_b 1\n");
     assert!(!bad.success);
     assert!(
-        bad.stderr.contains("invalid hex scale spec"),
+        bad.stderr.contains("invalid scale spec"),
         "stderr: {}",
         bad.stderr
     );

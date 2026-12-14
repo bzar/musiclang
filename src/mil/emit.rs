@@ -74,9 +74,9 @@ fn accidentals(accidental: i8) -> String {
 
 fn value_text(value: &Value) -> String {
     match value {
-        // Scale and Tonic are hexadecimal in MIL text (see SPEC.md).
-        Value::Scale(scale) => scale.to_hex(),
-        // Chord is a `_`-joined list of root-relative semitone offsets.
+        // Scale and Chord are `_`-joined lists of root-relative semitone
+        // offsets; only Tonic is hexadecimal in MIL text (see SPEC.md).
+        Value::Scale(scale) => scale.to_spec(),
         Value::Chord(tones) => tones
             .iter()
             .map(|tone| tone.to_string())
@@ -103,7 +103,7 @@ mod tests {
         let mil = Mil::new(vec![
             Statement::Push(
                 Stack::Scale,
-                Value::Scale(Scale::from_hex("023579A").unwrap()),
+                Value::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap()),
             ),
             Statement::Push(Stack::Chord, Value::Chord(vec![0, 3, 7])),
             Statement::Push(Stack::Tonic, Value::Tonic(10)),
@@ -135,7 +135,7 @@ mod tests {
         assert_eq!(
             emit(&mil),
             "\
-PUSH Scale 023579A
+PUSH Scale 0_2_3_5_7_9_10
 PUSH Chord 0_3_7
 PUSH Tonic A
 PUSH Duration 128

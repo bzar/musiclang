@@ -9,8 +9,8 @@ The MIL intermediate language is a sequence of statements that manipulate a set 
 Each stack has a default bottom value that is never popped.
 
 The value stacks and their defaults are:
-- Scale = 024579B
-  - Hexadecimal representation for the major (ionian) scale, each note represented as semitones from tonic
+- Scale = 0_2_4_5_7_9_11
+  - `_`-joined list of root-relative semitone offsets (signed decimals, the same notation as Chord) for the major (ionian) scale
 - Chord = 0
   - Chord tones as root-relative semitone offsets (`_`-joined signed decimals, e.g. `0_4_7` for a major triad); every played note is rendered through the scale (the root) and then expanded into these constant intervals, so a chord's quality never depends on the current scale. The root alone is the default, so chord expansion is the identity until a chord is pushed
 - Inversion = 0
@@ -48,7 +48,7 @@ dorian F5 tempo 60 1/4 {
 This would compile into MIL:
 
 ```
-PUSH Scale 023579A
+PUSH Scale 0_2_3_5_7_9_10
 PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
@@ -69,7 +69,7 @@ Most expressions in MUL take an expression as their final argument to wrap their
 For example the expression `dorian EXPR` compiles into
 
 ```
-PUSH Scale 023579A
+PUSH Scale 0_2_3_5_7_9_10
 <whatever EXPR compiles into>
 POP Scale
 ```
@@ -84,7 +84,7 @@ G major {
 
 ```MIL
 PUSH Tonic 7
-PUSH Scale 024579B
+PUSH Scale 0_2_4_5_7_9_11
 PLAY 0 2 4
 POP Scale
 POP Tonic
@@ -177,15 +177,15 @@ Chords can even be expressed with `I`–`VII` for major chords and `i`–`vii` f
 
 Two general primitives express every scale and chord; the vocabulary above is sugar over them.
 
-`Scale <hex> <expr>` pushes a scale around the wrapped expression, like a scale name does. `<hex>` lists the scale's semitone offsets from the tonic as hexadecimal digits, one digit per note — any length works (7 for the diatonic scales, 5 for pentatonics, 12 for chromatic). Digits are `0`–`B` (0–11 semitones): a scale only contains notes within one octave and never spans it — the note math wraps degrees over the scale length into the next and preceding octaves instead. `Scale 023579A { 1 3 5 }` is exactly what the prelude's `dorian` expands to:
+`Scale <spec> <expr>` pushes a scale around the wrapped expression, like a scale name does. `<spec>` is a `_`-joined list of the scale's semitone offsets from the tonic — the same chord-like notation as `Chord`'s spec: each part is a signed decimal (`0` is the tonic itself, negative offsets sit below it), and the offsets are exact. Any length works (7 for the diatonic scales, 5 for pentatonics, 12 for chromatic), and a scale may span more than one octave (offsets of 12 or more list wider ranges as-is) — the note math wraps degrees over the scale length into the next and preceding octaves. `Scale 0_2_3_5_7_9_10 { 1 3 5 }` is exactly what the prelude's `dorian` expands to:
 
 ```MIL
-PUSH Scale 023579A
+PUSH Scale 0_2_3_5_7_9_10
 PLAY 0 2 4
 POP Scale
 ```
 
-`Chord <spec> <expr>` pushes the chord's tones onto the Chord stack around the wrapped expression, so every played note inside is expanded into the chord when the MIL is rendered to MIDI. `<spec>` is a `_`-joined list of root-relative semitone offsets: each part is a signed decimal (`0` is the root itself, negative tones sit below it), and the offsets are exact — no accidentals. Like `Scale`'s hex digits, the spec is in semitones, so the chord's intervals are constant and its quality never depends on the current scale:
+`Chord <spec> <expr>` pushes the chord's tones onto the Chord stack around the wrapped expression, so every played note inside is expanded into the chord when the MIL is rendered to MIDI. `<spec>` is a `_`-joined list of root-relative semitone offsets: each part is a signed decimal (`0` is the root itself, negative tones sit below it), and the offsets are exact — no accidentals. Like `Scale`'s spec, the chord spec is in semitones, so the chord's intervals are constant and its quality never depends on the current scale:
 
 ```MUL
 Chord 0_3_7_10 { 1 4 5 1 }
