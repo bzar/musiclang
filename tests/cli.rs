@@ -309,6 +309,47 @@ POP Inversion
     assert_smf(&midi.stdout);
 }
 
+// -- Chord scales (roadmap.md) --------------------------------------------------
+
+#[test]
+fn chord_scales_compile_end_to_end() {
+    // The roadmap's example: `C4 M9 arp 1 { 1 2 3 4 5 }` opens the arpeggio
+    // context with `ARP 0` (degree 1, 0-based in MIL) and plays the M9
+    // tones as bare scale notes (C4, E4, G4, B4, D5).
+    let mil = run(&["--to-mil"], b"C4 M9 arp 1 { 1 2 3 4 5 }\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Tonic 0
+PUSH Octave 4
+PUSH Chord 0_4_7_11_14
+ARP 0
+PLAY 0 1 2 3 4
+POP Chord
+POP Scale
+POP Chord
+POP Octave
+POP Tonic
+"
+    );
+    // It survives the MIDI path, and negative degrees work there too.
+    let midi = run(&["-o", "-"], b"C4 M9 arp 1 { 1 2 3 4 5 }\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    let midi = run(&["-o", "-"], b"dorian arp -1 { 1 -1 2 }\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    // The zeroth degree does not exist in MUL, like the zeroth note.
+    let zero = run(&["--to-mil"], b"arp 0 1\n");
+    assert!(!zero.success);
+    assert!(
+        zero.stderr.contains("does not exist"),
+        "stderr: {}",
+        zero.stderr
+    );
+}
+
 // -- stdin / stdout paths ----------------------------------------------------
 
 #[test]

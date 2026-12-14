@@ -1,0 +1,10 @@
+PUSH Tonic 0
+PUSH Octave 4
+PUSH Chord 0_4_7_11_14
+ARP 0
+PLAY 0 1 2 3 4
+POP Chord
+POP Scale
+POP Chord
+POP Octave
+POP Tonic

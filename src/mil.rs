@@ -320,6 +320,14 @@ pub enum Statement {
     Play(Vec<PlayEvent>),
     /// Sync the listed tracks to the maximum of their current positions.
     Sync(Vec<u8>),
+    /// Build a chord scale (roadmap.md): pick the `degree`th note (a 0-based
+    /// scale index, wrapping like [`Scale::note_semitones`]) from the top
+    /// Scale, expand it into the chord on top of the Chord stack, turn those
+    /// notes into a new Scale (rooted at the picked note) and push it — then
+    /// push the identity chord, so the wrapped notes play as bare scale notes
+    /// instead of expanding into the source chord again. Undo with
+    /// `POP Chord` and `POP Scale`.
+    Arp(i16),
 }
 
 /// A complete MIL program.

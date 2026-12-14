@@ -53,8 +53,9 @@ impl Mul {
 /// - **Literals** ([`Expr::Literal`]): notes, chords, and pauses — the leaves.
 /// - **Sequences** ([`Expr::Sequence`]): `{ ... }`, a run of expressions.
 /// - **Parallels** ([`Expr::Concurrent`]): `[ ... ]`, concurrent tracks.
-/// - **Functions** ([`Expr::Chord`], [`Expr::Context`]): a head wrapping a
-///   following expression (chord expansion or stack pushes).
+/// - **Functions** ([`Expr::Chord`], [`Expr::Context`], [`Expr::Arp`]): a head
+///   wrapping a following expression (chord expansion, stack pushes, or an
+///   arpeggio context).
 /// - **Parameter references** ([`Expr::Ref`]): `let`-sugar, substituted away
 ///   at parse time; never reaches the compiler.
 ///
@@ -79,6 +80,11 @@ pub enum Expr {
     /// A context expression (scale, tonic, tempo, duration, ...) that pushes
     /// stack values, wraps an inner expression, then pops them.
     Context(Context),
+    /// `arp N <expr>`: a chord scale head (roadmap.md). Derives a Scale from
+    /// the Nth degree note of the current scale expanded by the current
+    /// chord and opens an arpeggio context around the inner expression;
+    /// compiles to `ARP <degree> <inner> POP Chord POP Scale`.
+    Arp(Arp),
     /// A reference to a `let` parameter — **transient sugar** (Step 1 of
     /// `functions-plan.md`): it exists only inside unapplied function bodies,
     /// between parsing and parse-time substitution, and must never reach the
@@ -104,6 +110,24 @@ pub struct Chord {
     /// (`0_3_7_10` → four tones).
     pub spec: Vec<i16>,
     /// The wrapped expression whose played notes gain the chord tones.
+    pub inner: Box<Expr>,
+}
+
+/// An arp expression: `arp N <expr>` — a chord scale head (roadmap.md).
+///
+/// The compiler opens an arpeggio context around the inner expression: the
+/// MIL `ARP` statement derives a Scale from the Nth degree note of the
+/// current scale expanded by the current chord and pushes it together with
+/// the identity chord, so the wrapped notes play as bare scale notes. The
+/// compilation closes the context with `POP Chord` and `POP Scale`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arp {
+    /// 1-based degree in the parent scale: the note the arpeggio is built
+    /// from (`1` is the tonic, `-1` the note before it). The MUL → MIL
+    /// compiler shifts positive degrees down by one like every note, so
+    /// `arp 1` becomes `ARP 0`.
+    pub degree: i16,
+    /// The wrapped expression, played in the derived chord scale.
     pub inner: Box<Expr>,
 }
 

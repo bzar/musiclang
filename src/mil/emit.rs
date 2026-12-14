@@ -39,6 +39,10 @@ fn emit_statement(out: &mut String, statement: &Statement) {
                 let _ = write!(out, " {track}");
             }
         }
+        // The chord-scale degree is a plain signed decimal (roadmap.md).
+        Statement::Arp(degree) => {
+            let _ = write!(out, "ARP {degree}");
+        }
     }
 }
 
@@ -130,6 +134,7 @@ mod tests {
                 }]),
             ]),
             Statement::Sync(vec![0, 1, 2]),
+            Statement::Arp(-1),
             Statement::Pop(Stack::Duration),
         ]);
         assert_eq!(
@@ -141,6 +146,7 @@ PUSH Tonic A
 PUSH Duration 128
 PLAY 0_2b_4# - 7
 SYNC 0 1 2
+ARP -1
 POP Duration
 "
         );

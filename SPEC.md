@@ -31,6 +31,8 @@ The `PUSH <stack> <value>` and `POP <stack>` statement push/pop values to/from e
 
 The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specified track, each note expanded into the chord on top of the Chord stack, re-voiced by the Inversion stack top. See "Note notation" for specifics.
 
+The `ARP <n>` statement opens a chord scale (see "Chord scales" in the MUL format): it picks the nth note (a 0-based scale index, wrapping like note degrees) from the top Scale, expands it into the chord on top of the Chord stack, and pushes those notes as a new Scale — degree 1 of the new scale is the picked note — then pushes the identity chord, so the notes played around it sound as bare scale notes. Close the context with `POP Chord` and `POP Scale`.
+
 Track positions can be synced with `SYNC <target 1> <target 2> [target 3] [target 4] ...`. The maximum position of the target tracks is assigned to each of them.
 
 ## MUL Text format
@@ -214,6 +216,29 @@ POP Chord
 ```
 
 In the default C4 major context this plays C5, E4 and G4 together: the major triad with its root moved up an octave (the first inversion). `inv 3` of the same triad plays C5, E5 and G5, and `inv -1` plays C4, E4 and G3. The keyword is case-sensitive, like `Scale` and `Chord`.
+
+### Chord scales
+
+A chord scale head `arp N <expr>` derives a Scale from the current chord's notes — for simple arpeggios. N is a degree in the parent scale (1-based like every MUL note; the zeroth degree does not exist): `ARP` picks that note, expands it into the chord on top of the Chord stack, and pushes the chord's tones as the new Scale, so degree 1 of the new scale is the picked note. It pushes the identity chord too, so the wrapped expression plays bare scale notes instead of expanding into the source chord again:
+
+```MUL
+C4 M9 arp 1 { 1 2 3 4 5 }
+```
+
+```MIL
+PUSH Tonic 0
+PUSH Octave 4
+PUSH Chord 0_4_7_11_14
+ARP 0
+PLAY 0 1 2 3 4
+POP Chord
+POP Scale
+POP Chord
+POP Octave
+POP Tonic
+```
+
+`ARP 0` picks degree 1 (the tonic, 0-based index 0), expands it into the M9 chord — C4, E4, G4, B4, D5 — and pushes `0_4_7_11_14` as the new Scale; the wrapped `1 2 3 4 5` walks that scale and plays exactly those notes. Like every head, `arp` takes exactly one expression as its argument; the degree word is a plain signed integer (no accidentals), and the keyword is case-sensitive, like `Scale`, `Chord` and `inv`.
 
 ### `let` definitions
 

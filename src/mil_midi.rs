@@ -24,6 +24,13 @@
 //!   re-finding the lowest tone after each move; negative counts move the
 //!   highest tone an octave down instead. The default 0 leaves the chord as
 //!   pushed.
+//! - Chord scale (roadmap.md): `ARP N` picks the Nth note (a 0-based scale
+//!   index, wrapping like a note degree) from the top Scale, expands it into
+//!   the chord on top of the Chord stack, and pushes those notes as a new
+//!   Scale (rooted at the picked note, so degree 1 of the new scale is the
+//!   picked note). It also pushes the identity chord, so the wrapped notes
+//!   play as bare scale notes instead of expanding into the source chord
+//!   again; `POP Chord` and `POP Scale` restore the context.
 //! - Fixed note-on velocity ([`VELOCITY`]); note-off uses velocity 0.
 //! - The default tempo is emitted as a set-tempo meta event at tick 0 on
 //!   track 0; tempo changes are emitted globally at the current position.
@@ -200,6 +207,7 @@ impl State {
             }
             Statement::Play(events) => self.play(events),
             Statement::Sync(tracks) => self.sync(tracks),
+            Statement::Arp(degree) => self.arp(*degree),
         }
     }
 
@@ -269,6 +277,36 @@ impl State {
                 }
             }
         }
+    }
+
+    /// `ARP <degree>` (roadmap.md): open the arpeggio context. Pick the
+    /// `degree`th note (a 0-based scale index, wrapping like a note degree)
+    /// from the top Scale, expand it into the chord on top of the Chord
+    /// stack, and push those notes as a new Scale — offsets relative to the
+    /// context root, so degree 1 of the new scale is exactly the picked
+    /// note. The identity chord is pushed too, so the notes played around
+    /// the ARP sound as bare scale notes instead of expanding into the
+    /// source chord again; `POP Chord` and `POP Scale` close the context.
+    fn arp(&mut self, degree: i16) {
+        let scale = self.top_scale().clone();
+        let chord = self.top_chord().to_vec();
+        // The picked note as a root-relative offset: `note_semitones`
+        // without the tonic and octave contributions, so the new scale
+        // stays rooted at the context tonic like any other scale.
+        let root = scale.note_semitones(degree, 0, 0, 0);
+        let offsets: Vec<i16> = chord
+            .iter()
+            .map(|&tone| root + i32::from(tone))
+            // Pathological degrees can push the offsets past i16; clamp
+            // like every other rendered value.
+            .map(|offset| offset.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
+            .collect();
+        let chord_scale = Scale::new(offsets).expect("a chord always has at least its root tone");
+        self.stacks[Stack::Scale as usize].push(Value::Scale(chord_scale));
+        // The identity chord keeps the wrapped notes bare: the source
+        // chord's tones live on in the derived Scale.
+        self.stacks[Stack::Chord as usize].push(Value::Chord(vec![0]));
+        self.after_stack_change();
     }
 
     /// Sync the listed tracks to the maximum of their current positions.
@@ -1054,5 +1092,127 @@ mod tests {
         ]
         .concat();
         assert_eq!(smf, expected);
+    }
+
+    // -- Chord scales (roadmap.md) -----------------------------------------------
+
+    #[test]
+    fn arp_derives_a_chord_scale_for_simple_arpeggios() {
+        // The roadmap's example, rendered from its compiled MIL: `C4 M9 arp
+        // 1 { 1 2 3 4 5 }` plays C4, E4, G4, B4 and D5. `ARP 0` picks the
+        // tonic (degree 1, 0-based like every MIL index), expands it into
+        // the M9 chord, and pushes `0_4_7_11_14` as the new Scale; the
+        // identity chord keeps the wrapped notes bare.
+        let midi = compile(
+            &parse(
+                "PUSH Tonic 0\n\
+                 PUSH Octave 4\n\
+                 PUSH Chord 0_4_7_11_14\n\
+                 ARP 0\n\
+                 PLAY 0 1 2 3 4\n\
+                 POP Chord\n\
+                 POP Scale\n\
+                 POP Chord\n\
+                 POP Octave\n\
+                 POP Tonic\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                // C4, E4, G4, B4, D5: the M9 tones one after another.
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 60),
+                on(Channel::Ch1, 64, 64),
+                off(Channel::Ch1, 128, 64),
+                on(Channel::Ch1, 128, 67),
+                off(Channel::Ch1, 192, 67),
+                on(Channel::Ch1, 192, 71),
+                off(Channel::Ch1, 256, 71),
+                on(Channel::Ch1, 256, 74),
+                off(Channel::Ch1, 320, 74),
+            ]
+        );
+    }
+
+    #[test]
+    fn arp_from_another_degree_roots_the_scale_at_that_note() {
+        // `arp 2` (ARP 1) in C4 major: the root is the second degree (D4);
+        // the major triad on it becomes the scale 2_6_9, so degree 1
+        // sounds D4 and degree 3 sounds A4.
+        let midi =
+            compile(&parse("PUSH Chord 0_4_7\nARP 1\nPLAY 0 2\nPOP Chord\nPOP Scale\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 62), // D4
+                off(Channel::Ch1, 64, 62),
+                on(Channel::Ch1, 64, 69), // A4
+                off(Channel::Ch1, 128, 69),
+            ]
+        );
+    }
+
+    #[test]
+    fn arp_restores_the_source_chord_after_the_pops() {
+        // The identity chord ARP pushes keeps the wrapped note bare; after
+        // POP Chord the source chord is back on top and expands the next
+        // note again.
+        let midi = compile(
+            &parse("PUSH Chord 0_4_7\nARP 0\nPLAY 0\nPOP Chord\nPOP Scale\nPLAY 0\n").unwrap(),
+        );
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                // Bare C4 from the derived scale.
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 60),
+                // The source chord is back: C4 E4 G4.
+                on(Channel::Ch1, 64, 60),
+                on(Channel::Ch1, 64, 64),
+                on(Channel::Ch1, 64, 67),
+                off(Channel::Ch1, 128, 60),
+                off(Channel::Ch1, 128, 64),
+                off(Channel::Ch1, 128, 67),
+            ]
+        );
+    }
+
+    #[test]
+    fn arp_takes_negative_degrees_from_the_preceding_octaves() {
+        // ARP -1 picks the note before the tonic (B3): the major triad on
+        // it becomes the scale -1_3_7; degree 1 sounds B3.
+        let midi =
+            compile(&parse("PUSH Chord 0_4_7\nARP -1\nPLAY 0\nPOP Chord\nPOP Scale\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 59), // B3
+                off(Channel::Ch1, 64, 59),
+            ]
+        );
+    }
+
+    #[test]
+    fn arp_with_the_default_chord_derives_a_one_note_scale() {
+        // With no chord pushed the chord is the root alone: the derived
+        // scale is the picked note itself, and degree 2 wraps it an octave
+        // up.
+        let midi = compile(&parse("ARP 0\nPLAY 0 1\nPOP Chord\nPOP Scale\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60), // C4
+                off(Channel::Ch1, 64, 60),
+                on(Channel::Ch1, 64, 72), // C5: the one-note scale wraps
+                off(Channel::Ch1, 128, 72),
+            ]
+        );
     }
 }

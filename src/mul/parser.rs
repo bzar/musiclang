@@ -49,7 +49,7 @@ use nom::{
 
 use crate::mil::Scale;
 
-use super::{Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, letter_semitones};
+use super::{Arp, Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, letter_semitones};
 
 /// Result of a MUL parse function: the remaining input and the parsed value,
 /// or a [`MulErr`].
@@ -231,6 +231,10 @@ fn substitute(body: &Expr, params: &[String], args: &[Expr]) -> Expr {
         Expr::Context(ctx) => Expr::Context(Context {
             pushes: ctx.pushes.clone(),
             inner: Box::new(substitute(&ctx.inner, params, args)),
+        }),
+        Expr::Arp(arp) => Expr::Arp(Arp {
+            degree: arp.degree,
+            inner: Box::new(substitute(&arp.inner, params, args)),
         }),
         Expr::Literal(_) => body.clone(),
     }
@@ -444,6 +448,45 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Inversion(inversion)], inner)))
         }
+        // `arp N a` (roadmap.md): the degree word is a raw signed integer
+        // (not an expression), then exactly one wrapped expression. Compiles
+        // to `ARP <degree> a POP Chord POP Scale`: the degree is a MUL note
+        // degree, shifted down by one like every positive note.
+        Some(WordKind::Arp) => {
+            let degree_start = skip_ws(input);
+            let (input, num) = match word(degree_start) {
+                Ok(ok) => ok,
+                Err(_) => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        degree_start,
+                        "`arp` expects a degree",
+                    )));
+                }
+            };
+            let degree = match parse_signed_i16_word(num) {
+                Some(0) => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        degree_start,
+                        ZERO_NOTE.to_string(),
+                    )));
+                }
+                Some(degree) => degree,
+                None => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        degree_start,
+                        format!("`arp` expects a degree (got `{num}`)"),
+                    )));
+                }
+            };
+            let (input, inner) = head_arg(input, scope, params, w)?;
+            Ok((
+                input,
+                Expr::Arp(Arp {
+                    degree,
+                    inner: Box::new(inner),
+                }),
+            ))
+        }
         // Repetition (`Nx a`, roadmap.md): desugars at parse time to a
         // sequence of N copies of the wrapped expression — `3x { 1 2 }` is
         // `{ { 1 2 } { 1 2 } { 1 2 } }`. `0x` wraps nothing.
@@ -569,6 +612,10 @@ enum WordKind {
     /// `inv` — a signed inversion count word follows (`inv N a`, roadmap.md):
     /// N is pushed to the Inversion stack around `a`.
     Inv,
+    /// `arp` — a signed degree word follows (`arp N a`, roadmap.md): a chord
+    /// scale is derived from the Nth degree of the current scale and opened
+    /// around `a`.
+    Arp,
     /// `Nx` — a repetition count (`3x`, `12x`): the following expression is
     /// repeated N times (roadmap.md).
     Repeat(u16),
@@ -597,13 +644,15 @@ fn classify_word(w: &str) -> Option<WordKind> {
     if w.eq_ignore_ascii_case("tempo") {
         return Some(WordKind::Tempo);
     }
-    // `Scale`/`Chord`/`inv` (case-sensitive, Step 2 of functions-plan.md and
-    // roadmap.md); their spec/count word is read next, as a raw word. Checked
-    // before pitch names so a `C`-initial word is not mistaken for a pitch.
+    // `Scale`/`Chord`/`inv`/`arp` (case-sensitive, Step 2 of functions-plan.md
+    // and roadmap.md); their spec/count/degree word is read next, as a raw
+    // word. Checked before pitch names so a `C`-initial word is not mistaken
+    // for a pitch (and `arp` is not mistaken for one starting with `A`).
     match w {
         "Scale" => return Some(WordKind::Scale),
         "Chord" => return Some(WordKind::ChordSpec),
         "inv" => return Some(WordKind::Inv),
+        "arp" => return Some(WordKind::Arp),
         _ => {}
     }
     let first = w.chars().next()?;
@@ -872,7 +921,7 @@ fn pause_expr() -> Expr {
 mod tests {
     use super::*;
     use crate::mil::Scale;
-    use crate::mul::{Chord, Context, Duration, Expr, Literal, NoteTok, Push};
+    use crate::mul::{Arp, Chord, Context, Duration, Expr, Literal, NoteTok, Push};
 
     #[test]
     fn parses_a_single_note() {
@@ -2047,6 +2096,106 @@ G major {
         // the keyword (the same way any built-in word can be shadowed).
         let mul = parse("let inv a = { a 2 }\ninv 1").unwrap();
         assert_eq!(mul.exprs(), &[Expr::Sequence(vec![note(1, 0), note(2, 0)])]);
+    }
+
+    // -- Chord scales (`arp N a`, roadmap.md) -----------------------------------
+
+    #[test]
+    fn parses_an_arp_head() {
+        // `arp 1 1`: a chord-scale head over degree 1 and one note.
+        let mul = parse("arp 1 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Arp(Arp {
+                degree: 1,
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+        // Negative degrees count down from the tonic, like notes.
+        let mul = parse("arp -1 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Arp(a) => {
+                assert_eq!(a.degree, -1);
+                assert_eq!(*a.inner, note(1, 0));
+            }
+            other => panic!("expected an arp, got {other:?}"),
+        }
+        // The degree itself can be multi-digit.
+        let mul = parse("arp 12 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Arp(a) => assert_eq!(a.degree, 12),
+            other => panic!("expected an arp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn arp_wraps_one_expression_like_any_head() {
+        // `arp` eats exactly one following expression; a head nests inside
+        // it, and an arp inside a head compiles inside it.
+        let mul = parse_with_prelude("arp 1 M 2").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Arp(a) => {
+                assert_eq!(a.degree, 1);
+                match &*a.inner {
+                    Expr::Chord(c) => {
+                        assert_eq!(c.spec, vec![0, 4, 7]);
+                        assert_eq!(*c.inner, note(2, 0));
+                    }
+                    other => panic!("expected a chord, got {other:?}"),
+                }
+            }
+            other => panic!("expected an arp, got {other:?}"),
+        }
+        // And an arp inside a chord head wraps the note.
+        let mul = parse_with_prelude("M9 arp 1 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Chord(c) => {
+                assert_eq!(c.spec, vec![0, 4, 7, 11, 14]);
+                assert!(matches!(*c.inner, Expr::Arp(_)));
+            }
+            other => panic!("expected a chord, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_arp() {
+        // The degree is required and must be a whole number ...
+        let err = parse("arp").unwrap_err();
+        assert!(err.contains("`arp` expects a degree"), "{err}");
+        let err = parse("arp 1").unwrap_err();
+        assert!(err.contains("`arp` expects an expression"), "{err}");
+        let err = parse("arp abc 1").unwrap_err();
+        assert!(err.contains("expects a degree"), "{err}");
+        assert!(parse("arp 3x 1").is_err()); // a repetition word is no degree
+        assert!(parse("arp 1/4 1").is_err()); // ... nor a duration fraction
+        assert!(parse("arp 3b 1").is_err()); // no accidentals on the degree
+        assert!(parse("arp 32768 1").is_err()); // i16 range
+        // ... and the zeroth degree does not exist in MUL, like the zeroth
+        // note.
+        let err = parse("arp 0 1").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        let err = parse("arp -0 1").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        // The keyword is case-sensitive, like `Scale`/`Chord`/`inv`.
+        assert!(parse("ARP 1 1").is_err());
+        assert!(parse("Arp 1 1").is_err());
+    }
+
+    #[test]
+    fn arp_is_shadowable_by_a_let() {
+        // Scope resolution runs before built-ins: a user `let arp` shadows
+        // the keyword (the same way any built-in word can be shadowed).
+        let mul = parse("let arp a = { a 2 }\narp 1").unwrap();
+        assert_eq!(mul.exprs(), &[Expr::Sequence(vec![note(1, 0), note(2, 0)])]);
+    }
+
+    #[test]
+    fn arp_desugars_inside_let_bodies() {
+        // An arp stored in a function body substitutes like any other head.
+        assert_eq!(
+            parse("let f a = arp 1 a\nf 3").unwrap().exprs(),
+            parse("arp 1 3").unwrap().exprs()
+        );
     }
 
     fn major(deg: i16) -> Expr {

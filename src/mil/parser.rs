@@ -6,6 +6,7 @@
 //! program    := statement*
 //! statement  := "PUSH" ws stack value | "POP" ws stack
 //!             | "PLAY" ws play_event+ | "SYNC" ws track+
+//!             | "ARP" ws degree
 //! value      := Scale: tone ("_" tone)* | Chord: tone ("_" tone)*
 //!             | Tonic: hexnumber | Inversion: ["-"] decimal
 //!             | other stacks: decimal
@@ -13,6 +14,7 @@
 //! pause      := "-" not followed by a digit
 //! note       := ["-"] decimal ("#" | "b")*
 //! tone       := ["-"] decimal
+//! degree     := ["-"] decimal
 //! ```
 //!
 //! Tonic values are hexadecimal in MIL text (see SPEC.md); the other stacks
@@ -21,7 +23,10 @@
 //! `0_4_7` a major triad, `0_2_4_5_7_9_11` the major scale). Note degrees
 //! are signed scale indices: `0` is the tonic, and negative indices pick
 //! notes from the preceding octaves (`-1` is the note before the tonic).
-//! Scale offsets may span more than one octave (roadmap.md).
+//! Scale offsets may span more than one octave (roadmap.md). `ARP <degree>`
+//! is the chord-scale statement (roadmap.md): it picks the `degree`th scale
+//! note (the same 0-based signed index as a note), expands it into the top
+//! chord, and pushes the result as a Scale plus the identity chord.
 
 use nom::{
     IResult, Parser,
@@ -81,7 +86,7 @@ fn parse_error(text: &str, err: &nom::Err<nom::error::Error<&str>>) -> String {
 }
 
 fn statement(input: &str) -> IResult<&str, Statement> {
-    alt((push, pop, play, sync)).parse(input)
+    alt((push, pop, play, sync, arp)).parse(input)
 }
 
 fn push(input: &str) -> IResult<&str, Statement> {
@@ -114,6 +119,24 @@ fn sync(input: &str) -> IResult<&str, Statement> {
     )
     .parse(input)?;
     Ok((input, Statement::Sync(tracks)))
+}
+
+/// `ARP <degree>`: the chord-scale statement (roadmap.md). It picks the
+/// `degree`th note from the top Scale, expands it into the top chord, and
+/// pushes the result as a Scale plus the identity chord.
+fn arp(input: &str) -> IResult<&str, Statement> {
+    let (input, degree) = preceded(tag("ARP"), preceded(multispace1, arp_degree)).parse(input)?;
+    Ok((input, Statement::Arp(degree)))
+}
+
+/// An ARP degree: a 0-based signed scale index — the same index notation as
+/// a note degree (an optional `-`, wrapping into the preceding octaves, and
+/// decimal digits), parsed as an `i16`. No accidentals: the index selects
+/// the scale note as-is.
+fn arp_degree(input: &str) -> IResult<&str, i16> {
+    let (input, negative) = opt(tag("-")).parse(input)?;
+    let negative = negative.is_some();
+    map_res(decimal, move |text: &str| signed_i16(negative)(text)).parse(input)
 }
 
 fn stack_name(input: &str) -> IResult<&str, Stack> {
@@ -550,6 +573,33 @@ SYNC 0 1 2 3
         assert!(parse("PUSH Inversion -32768\n").is_ok());
         // A bare `-` is no inversion count.
         assert!(parse("PUSH Inversion -\n").is_err());
+    }
+
+    #[test]
+    fn parses_arp_statements() {
+        // The chord-scale statement takes a 0-based signed scale index
+        // (roadmap.md), the same index notation as a note degree.
+        let mil = parse("ARP 0\nARP -1\n").unwrap();
+        assert_eq!(mil.statements(), &[Statement::Arp(0), Statement::Arp(-1)]);
+        // The i16 bounds are enforced like the note degrees.
+        assert!(parse("ARP 32768\n").is_err());
+        assert!(parse("ARP -32769\n").is_err());
+        assert!(parse("ARP -32768\n").is_ok());
+        // A missing or bare `-` degree is no ARP.
+        assert!(parse("ARP\n").is_err());
+        assert!(parse("ARP -\n").is_err());
+        assert!(parse("ARP abc\n").is_err());
+        // Accidentals are not part of the degree notation.
+        assert!(parse("ARP 0b\n").is_err());
+    }
+
+    #[test]
+    fn arp_round_trips() {
+        let text = "ARP 0\nPLAY 0 1 2\nPOP Scale\nPOP Chord\n";
+        let mil = parse(text).unwrap();
+        let emitted = crate::mil::emit::emit(&mil);
+        assert_eq!(emitted, text, "emit(parse(text)) != text");
+        assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
     }
 
     #[test]

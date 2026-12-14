@@ -15,6 +15,11 @@
 //!   compile the inner expression, and pop. The expansion of played notes
 //!   into chord tones happens in `mil_midi` when the notes are rendered.
 //!   Pauses carry no degree and pass through unchanged.
+//! - Arp expressions (`arp N a`, roadmap.md) open a chord-scale context:
+//!   `ARP <degree>` (the degree shifted down by one like every note) picks
+//!   that note from the current scale, expands it into the current chord,
+//!   and pushes the result with the identity chord; the inner expression
+//!   compiles inside the context, closed by `POP Chord` and `POP Scale`.
 //! - `[ ]` blocks allocate unused tracks, `SYNC` the current track with the
 //!   allocated ones, compile each expression under its own `PUSH Track`/
 //!   `POP Track`, and `SYNC` again (see SPEC.md).
@@ -100,6 +105,17 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
             out
         }
         Expr::Context(ctx) => compile_context(ctx, state),
+        Expr::Arp(arp) => {
+            // `arp N a` (roadmap.md): open the arpeggio context (the ARP
+            // statement pushes the derived Scale and the identity chord),
+            // compile the inner expression inside it, close it. Positive
+            // degrees shift down by one like every note.
+            let mut out = vec![Statement::Arp(mil_degree(arp.degree))];
+            out.extend(compile_expr(&arp.inner, state));
+            out.push(Statement::Pop(Stack::Chord));
+            out.push(Statement::Pop(Stack::Scale));
+            out
+        }
         // Invariant (functions-plan.md 1.2): `let` bodies are substituted at
         // parse time, so a parameter reference never reaches the compiler.
         Expr::Ref(name) => unreachable!("unsubstituted `let` parameter reference `{name}`"),
@@ -631,6 +647,78 @@ SYNC 0 1 2 3
         );
     }
 
+    // -- Chord scales (`arp N a`, roadmap.md) ------------------------------------
+
+    #[test]
+    fn golden_arp_example_from_the_roadmap() {
+        // `C4 M9 arp 1 { 1 2 3 4 5 }`: the ARP statement derives the M9
+        // chord scale from degree 1 (ARP 0, 0-based like every MIL index)
+        // and opens the arpeggio context; the wrapped sequence plays bare
+        // scale notes inside it (roadmap.md: C4, E4, G4, B4, D5).
+        assert_eq!(
+            compile_to_text("C4 M9 arp 1 { 1 2 3 4 5 }"),
+            "\
+PUSH Tonic 0
+PUSH Octave 4
+PUSH Chord 0_4_7_11_14
+ARP 0
+PLAY 0 1 2 3 4
+POP Chord
+POP Scale
+POP Chord
+POP Octave
+POP Tonic
+"
+        );
+    }
+
+    #[test]
+    fn arp_opens_and_closes_the_arpeggio_context() {
+        // The degree is a MUL note degree: positive degrees shift down by
+        // one like every note, negatives pass through.
+        assert_eq!(
+            compile_to_text("arp 1 1"),
+            "ARP 0\nPLAY 0\nPOP Chord\nPOP Scale\n"
+        );
+        assert_eq!(
+            compile_to_text("arp 2 1"),
+            "ARP 1\nPLAY 0\nPOP Chord\nPOP Scale\n"
+        );
+        assert_eq!(
+            compile_to_text("arp -1 1"),
+            "ARP -1\nPLAY 0\nPOP Chord\nPOP Scale\n"
+        );
+    }
+
+    #[test]
+    fn arp_composes_with_chords_and_scales() {
+        // The arp context sits inside the surrounding pushes: `dorian arp
+        // 1 1` derives its scale from the dorian context, and an arp inside
+        // a chord head derives from the chord.
+        assert_eq!(
+            compile_to_text("dorian arp 1 1"),
+            "\
+PUSH Scale 0_2_3_5_7_9_10
+ARP 0
+PLAY 0
+POP Chord
+POP Scale
+POP Scale
+"
+        );
+        assert_eq!(
+            compile_to_text("M9 arp 2 1"),
+            "\
+PUSH Chord 0_4_7_11_14
+ARP 1
+PLAY 0
+POP Chord
+POP Scale
+POP Chord
+"
+        );
+    }
+
     // -- Compilation rules --------------------------------------------------
 
     #[test]
@@ -1001,6 +1089,13 @@ SYNC 0 1 2
                     Statement::Push(stack, _) => pushes[stack as usize] += 1,
                     Statement::Pop(stack) => pops[stack as usize] += 1,
                     Statement::Play(_) | Statement::Sync(_) => {}
+                    // ARP opens the arpeggio context: it pushes the derived
+                    // Scale and the identity chord (closed by the compiled
+                    // `POP Chord` and `POP Scale`).
+                    Statement::Arp(_) => {
+                        pushes[Stack::Scale as usize] += 1;
+                        pushes[Stack::Chord as usize] += 1;
+                    }
                 }
             }
             assert_eq!(pushes, pops, "unbalanced PUSH/POP in {mul_text:?}");
@@ -1040,6 +1135,12 @@ SYNC 0 1 2
             "inv 1 1",
             "M inv -2 1_3_5",
             "inv 1 inv 2 { 1 2 3 }",
+            // Chord scales (roadmap.md).
+            "arp 1 1",
+            "arp -1 1",
+            "C4 M9 arp 1 { 1 2 3 4 5 }",
+            "dorian arp 1 1",
+            "M9 arp 2 M arp 1 1",
         ] {
             assert_balanced(text);
         }
