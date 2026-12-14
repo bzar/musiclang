@@ -49,12 +49,17 @@ fn emit_statement(out: &mut String, statement: &Statement) {
 fn emit_event(out: &mut String, event: &PlayEvent) {
     match event {
         PlayEvent::Pause => out.push('-'),
-        PlayEvent::Notes(notes) => {
+        PlayEvent::Notes(notes, duration) => {
             for (i, note) in notes.iter().enumerate() {
                 if i > 0 {
                     out.push('_');
                 }
                 emit_note(out, note);
+            }
+            // The event's own duration shorthand rides at the end
+            // (roadmap.md): `0_2_4/2`, `2/8.`.
+            if let Some(duration) = duration {
+                out.push_str(&duration.to_text());
             }
         }
     }
@@ -100,7 +105,7 @@ fn value_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mil::{Scale, Stack};
+    use crate::mil::{NoteDuration, Scale, Stack};
 
     #[test]
     fn emits_all_statement_kinds() {
@@ -113,25 +118,31 @@ mod tests {
             Statement::Push(Stack::Tonic, Value::Tonic(10)),
             Statement::Push(Stack::Duration, Value::Duration(128)),
             Statement::Play(vec![
-                PlayEvent::Notes(vec![
-                    Note {
-                        degree: 0,
-                        accidental: 0,
-                    },
-                    Note {
-                        degree: 2,
-                        accidental: -1,
-                    },
-                    Note {
-                        degree: 4,
-                        accidental: 1,
-                    },
-                ]),
+                PlayEvent::Notes(
+                    vec![
+                        Note {
+                            degree: 0,
+                            accidental: 0,
+                        },
+                        Note {
+                            degree: 2,
+                            accidental: -1,
+                        },
+                        Note {
+                            degree: 4,
+                            accidental: 1,
+                        },
+                    ],
+                    None,
+                ),
                 PlayEvent::Pause,
-                PlayEvent::Notes(vec![Note {
-                    degree: 7,
-                    accidental: 0,
-                }]),
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: 7,
+                        accidental: 0,
+                    }],
+                    None,
+                ),
             ]),
             Statement::Sync(vec![0, 1, 2]),
             Statement::Arp(-1),
@@ -150,6 +161,46 @@ ARP -1
 POP Duration
 "
         );
+    }
+
+    #[test]
+    fn emits_note_duration_shorthands() {
+        // roadmap.md: the shorthand rides at the end of the event —
+        // `0/4`, the chord `0_2_4/2`, the dotted `2/8.`.
+        let mil = Mil::new(vec![Statement::Play(vec![
+            PlayEvent::Notes(
+                vec![Note {
+                    degree: 0,
+                    accidental: 0,
+                }],
+                Some(NoteDuration::new(4, false)),
+            ),
+            PlayEvent::Notes(
+                vec![
+                    Note {
+                        degree: 0,
+                        accidental: 0,
+                    },
+                    Note {
+                        degree: 2,
+                        accidental: 0,
+                    },
+                    Note {
+                        degree: 4,
+                        accidental: 0,
+                    },
+                ],
+                Some(NoteDuration::new(2, false)),
+            ),
+            PlayEvent::Notes(
+                vec![Note {
+                    degree: 2,
+                    accidental: 0,
+                }],
+                Some(NoteDuration::new(8, true)),
+            ),
+        ])]);
+        assert_eq!(emit(&mil), "PLAY 0/4 0_2_4/2 2/8.\n");
     }
 
     #[test]

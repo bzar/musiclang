@@ -136,7 +136,7 @@ fn ast_dump_shows_ast_and_mil() {
     assert!(out.contains("MIL:"), "missing MIL dump: {out}");
     // The compiled MIL of the twinkle fixture, verbatim.
     assert!(
-        out.contains("PLAY 0 0 4 4 5 5 4 - 3 3 2 2 1 1"),
+        out.contains("PLAY 0 0 4 4 5 5 4 - 3 3 2 2 1 1 0/2"),
         "missing PLAY in dump: {out}"
     );
     // Debug output goes to stdout and creates no generated file.
@@ -178,7 +178,7 @@ POP Scale
 #[test]
 fn prelude_names_survive_the_midi_path() {
     // MUL -> MIDI end to end with prelude chord names.
-    let run = run(&["-o", "-"], b"C4 1/4 { m7 1 Dom7#9 3 sus4 5 }\n");
+    let run = run(&["-o", "-"], b"C4 len 1/4 { m7 1 Dom7#9 3 sus4 5 }\n");
     assert!(run.success, "stderr: {}", run.stderr);
     assert_smf(&run.stdout);
 }
@@ -212,6 +212,47 @@ PLAY 0 1
     );
     // And it survives the MIDI path.
     let midi = run(&["-o", "-"], b"3x { 1 2 }\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+}
+
+// -- Note durations (roadmap.md) -----------------------------------------------
+
+#[test]
+fn note_durations_compile_end_to_end() {
+    // The duration shorthand: `1/4` is degree 1 with duration 1/4,
+    // `1_3_5/2` a chord with duration 1/2, `3/8.` a dotted eighth — the
+    // shorthand rides the MIL event. The duration block is the explicit
+    // `len` head (a Duration stack push around the wrapped expression).
+    let mil = run(&["--to-mil"], b"1/4 1_3_5/2 3/8. len 1/2 1\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PLAY 0/4 0_2_4/2 2/8.
+PUSH Duration 128
+PLAY 0
+POP Duration
+"
+    );
+    // MIL round trip: the shorthands survive `--from-mil` input too.
+    let mil = run(&["--to-mil"], b"len 1/4 M 1/8.\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Duration 64
+PUSH Chord 0_4_7
+PLAY 0/8.
+POP Chord
+POP Duration
+"
+    );
+    // And the shorthands survive the MIDI path.
+    let midi = run(&["-o", "-"], b"1/4 1_3_5/2 3/8. len 1/2 1\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    let midi = run(&["--from-mil"], b"PLAY 0/4 0_2_4/2 2/8.\n");
     assert!(midi.success, "stderr: {}", midi.stderr);
     assert_smf(&midi.stdout);
 }

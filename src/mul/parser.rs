@@ -25,6 +25,19 @@
 //! never sees repetition. The count may be more than one digit; `0x` wraps
 //! nothing (an empty sequence).
 //!
+//! # Note durations
+//!
+//! Notes and chords carry an optional duration shorthand — a `/` and a
+//! denominator, with an optional `.` for a dotted note (roadmap.md):
+//! `1/4` is degree 1 with duration 1/4, `1_3_5/2` the chord `1_3_5` with
+//! duration 1/2, and `3/8.` degree 3 with a dotted eighth (1/8 + 1/16). The
+//! shorthand rides the literal into the MIL event, overriding the Duration
+//! stack at render time.
+//!
+//! The duration *block* — pushing a Duration around a whole expression — is
+//! the explicit `len` head: `len 1/4 { 1 2 3 }`. The fraction word is
+//! `num/den`, optionally dotted (`len 1/4.` is a dotted quarter).
+//!
 //! Errors carry a message (nom 8 dropped `VerboseError`, so the parser uses
 //! its own [`MulErr`] error type); positions are rendered via
 //! [`crate::position`] in [`parse`].
@@ -47,7 +60,7 @@ use nom::{
     error::{ErrorKind, ParseError},
 };
 
-use crate::mil::Scale;
+use crate::mil::{NoteDuration, Scale};
 
 use super::{Arp, Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, letter_semitones};
 
@@ -427,8 +440,8 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
     }
     // 3. Built-in word.
     match classify_word(w) {
-        Some(WordKind::Note(tok)) => Ok((input, note_expr(tok))),
-        Some(WordKind::ChordNotes(toks)) => Ok((input, notes_expr(toks))),
+        Some(WordKind::Note(tok, duration)) => Ok((input, note_expr(tok, duration))),
+        Some(WordKind::ChordNotes(toks, duration)) => Ok((input, notes_expr(toks, duration))),
         Some(WordKind::Pause) => Ok((input, pause_expr())),
         // `Scale`/`Chord` (Step 2 of functions-plan.md): the spec is a raw
         // word (not an expression), then exactly one wrapped expression.
@@ -554,9 +567,33 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
                 context_expr(vec![Push::Instrument(instrument)], inner),
             ))
         }
-        Some(WordKind::Duration(dur)) => {
+        // `len 1/4 a` (roadmap.md): the duration block head — a fraction
+        // word (`num/den`, optionally dotted) follows, then exactly one
+        // wrapped expression. Compiles like any context: push the duration
+        // around `a`, pop after. (The bare `1/4 a` form is gone: `1/4` is
+        // now a note with its own duration shorthand.)
+        Some(WordKind::Len) => {
+            let fraction_start = skip_ws(input);
+            let (input, fraction) = match word(fraction_start) {
+                Ok(ok) => ok,
+                Err(_) => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        fraction_start,
+                        "`len` expects a duration fraction",
+                    )));
+                }
+            };
+            let duration = match parse_duration_fraction(fraction) {
+                Some(duration) => duration,
+                None => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        fraction_start,
+                        format!("`len` expects a duration fraction (got `{fraction}`)"),
+                    )));
+                }
+            };
             let (input, inner) = head_arg(input, scope, params, w)?;
-            Ok((input, context_expr(vec![Push::Duration(dur)], inner)))
+            Ok((input, context_expr(vec![Push::Duration(duration)], inner)))
         }
         Some(WordKind::Pitch { tonic, octave }) => {
             let mut pushes = vec![Push::Tonic(tonic)];
@@ -646,8 +683,10 @@ fn word<'a>(input: &'a str) -> PResult<'a, &'a str> {
 
 /// The kind of a word token.
 enum WordKind {
-    Note(NoteTok),
-    ChordNotes(Vec<NoteTok>),
+    /// A note, with its optional duration shorthand (`1/4`, roadmap.md).
+    Note(NoteTok, Option<NoteDuration>),
+    /// A `_` chord, with its optional duration shorthand (`1_3_5/2`).
+    ChordNotes(Vec<NoteTok>, Option<NoteDuration>),
     /// `Scale` — the `_`-joined semitone spec word follows (Step 2 of
     /// functions-plan.md; chord-like notation, roadmap.md).
     Scale,
@@ -667,7 +706,9 @@ enum WordKind {
     /// `Instrument` — a General MIDI program number word follows
     /// (`Instrument N a`): N is pushed to the Instrument stack around `a`.
     Instrument,
-    Duration(Duration),
+    /// `len` — a duration fraction word follows (`len 1/4 a`, roadmap.md):
+    /// the fraction is pushed to the Duration stack around `a`.
+    Len,
     Pitch {
         tonic: u8,
         octave: Option<u8>,
@@ -679,10 +720,10 @@ enum WordKind {
 /// complete expression (yet) or is malformed.
 ///
 /// The base language knows only the primitives: `Scale`/`Chord` heads,
-/// `Instrument`, repetition counts (`3x`), `tempo`, pitch names,
-/// notes/durations/fractions, and pause. The chord and scale vocabulary (`M`, `m7`, `dorian`, `I`, ...) is
-/// prelude sugar resolved against the scope before this runs, so it never
-/// appears here.
+/// `Instrument`, `len`, repetition counts (`3x`), `tempo`, pitch names,
+/// notes (with `/den[.]` duration shorthands), and pause. The chord and
+/// scale vocabulary (`M`, `m7`, `dorian`, `I`, ...) is prelude sugar resolved
+/// against the scope before this runs, so it never appears here.
 ///
 /// Checks are ordered so that longer keywords win over shorter, overlapping
 /// forms (`Scale`/`Chord` before a pitch name starting with `C`).
@@ -691,10 +732,10 @@ fn classify_word(w: &str) -> Option<WordKind> {
     if w.eq_ignore_ascii_case("tempo") {
         return Some(WordKind::Tempo);
     }
-    // `Scale`/`Chord`/`inv`/`arp`/`Instrument` (case-sensitive, Step 2 of
-    // functions-plan.md and roadmap.md); their spec/count/degree/number word
-    // is read next, as a raw word. Checked before pitch names so a
-    // `C`-initial word is not mistaken for a pitch (and `arp` is not
+    // `Scale`/`Chord`/`inv`/`arp`/`Instrument`/`len` (case-sensitive, Step 2
+    // of functions-plan.md and roadmap.md); their spec/count/degree/number/
+    // fraction word is read next, as a raw word. Checked before pitch names
+    // so a `C`-initial word is not mistaken for a pitch (and `arp` is not
     // mistaken for one starting with `A`).
     match w {
         "Scale" => return Some(WordKind::Scale),
@@ -702,6 +743,7 @@ fn classify_word(w: &str) -> Option<WordKind> {
         "inv" => return Some(WordKind::Inv),
         "arp" => return Some(WordKind::Arp),
         "Instrument" => return Some(WordKind::Instrument),
+        "len" => return Some(WordKind::Len),
         _ => {}
     }
     let first = w.chars().next()?;
@@ -710,23 +752,33 @@ fn classify_word(w: &str) -> Option<WordKind> {
         let (tonic, octave) = parse_pitch_name(w)?;
         return Some(WordKind::Pitch { tonic, octave });
     }
-    // Digit-starting words: `_` chords, `/` durations, repetition counts
-    // (`3x`, `12x`), or plain notes. A leading `-` before a digit marks a
-    // negative note (`-1` is the note before the tonic); the word `-` alone
-    // is the pause, checked below.
+    // Digit-starting words: notes and `_` chords (each with an optional
+    // `/den[.]` duration shorthand, roadmap.md), repetition counts (`3x`,
+    // `12x`), or plain notes. A leading `-` before a digit marks a negative
+    // note (`-1` is the note before the tonic); the word `-` alone is the
+    // pause, checked below.
     if first.is_ascii_digit()
         || (first == '-' && w.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
     {
-        if w.contains('_') {
-            return Some(WordKind::ChordNotes(parse_chord_notes(w)?));
+        // A trailing `/den[.]` is the note's own duration shorthand:
+        // `1/4` is degree 1 with duration 1/4, `1_3_5/2` a chord with
+        // duration 1/2, `3/8.` a dotted eighth.
+        if let Some((base, duration)) = split_note_duration(w) {
+            if base.contains('_') {
+                return Some(WordKind::ChordNotes(
+                    parse_chord_notes(base)?,
+                    Some(duration),
+                ));
+            }
+            return Some(WordKind::Note(parse_note(base)?, Some(duration)));
         }
-        if w.contains('/') {
-            return Some(WordKind::Duration(parse_fraction(w)?));
+        if w.contains('_') {
+            return Some(WordKind::ChordNotes(parse_chord_notes(w)?, None));
         }
         if let Some(count) = parse_repeat_count(w) {
             return Some(WordKind::Repeat(count));
         }
-        return Some(WordKind::Note(parse_note(w)?));
+        return Some(WordKind::Note(parse_note(w)?, None));
     }
     // Pause.
     if w == "-" {
@@ -741,18 +793,24 @@ const ZERO_NOTE: &str =
     "note `0` does not exist: MUL notes are 1-based (`1` is the tonic, `-1` the note before it)";
 
 /// Whether `w` is note-shaped (a plain note or a `_` chord, with optional
-/// accidentals) and names the zeroth degree somewhere. MUL counts from 1:
-/// there is no zeroth note, so `0` (and `0` inside a chord) is a dedicated
-/// error rather than an unknown word. Repetition heads (`0x`) and duration
-/// fractions (`0/4`) are not notes and never match.
+/// accidentals and a `/den[.]` duration shorthand) and names the zeroth
+/// degree somewhere. MUL counts from 1: there is no zeroth note, so `0` (and
+/// `0` inside a chord, or under a shorthand like `0/4`) is a dedicated error
+/// rather than an unknown word. Repetition heads (`0x`) never match.
 fn is_zero_note(w: &str) -> bool {
-    if w == "-" || w.contains('/') || parse_repeat_count(w).is_some() {
+    if w == "-" {
         return false;
     }
-    let parts: Vec<&str> = if w.contains('_') {
-        w.split('_').collect()
+    // A duration shorthand is a note with its own duration: the zeroth
+    // check applies to its note part.
+    let base = split_note_duration(w).map_or(w, |(base, _)| base);
+    if base.contains('/') || parse_repeat_count(base).is_some() {
+        return false;
+    }
+    let parts: Vec<&str> = if base.contains('_') {
+        base.split('_').collect()
     } else {
-        vec![w]
+        vec![base]
     };
     parts.iter().any(|part| {
         let digits = part.strip_prefix('-').unwrap_or(part);
@@ -766,15 +824,46 @@ fn parse_chord_notes(w: &str) -> Option<Vec<NoteTok>> {
     w.split('_').map(parse_note).collect()
 }
 
-/// Parse a `num/den` duration fraction.
-fn parse_fraction(w: &str) -> Option<Duration> {
-    let mut parts = w.split('/');
-    let num: u16 = parts.next()?.parse().ok()?;
-    let den: u16 = parts.next()?.parse().ok()?;
+/// Split the trailing duration shorthand off a note-shaped word: the
+/// `/den[.]` suffix (roadmap.md) and the word part before it. `None` when
+/// the word carries no well-formed shorthand — a `/` that does not start a
+/// `/den[.]` suffix leaves the whole word note-shaped (and malformed).
+fn split_note_duration(w: &str) -> Option<(&str, NoteDuration)> {
+    let slash = w.find('/')?;
+    let rest = &w[slash + 1..]; // `/` is one byte, so this is a boundary.
+    let (digits, dotted) = match rest.strip_suffix('.') {
+        Some(digits) => (digits, true),
+        None => (rest, false),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((&w[..slash], NoteDuration::new(digits.parse().ok()?, dotted)))
+}
+
+/// Parse a `len` duration fraction: `num/den`, optionally dotted (`1/4.` is
+/// 1/4 + 1/8 = 3/8 of a whole note; roadmap.md). The dot folds into the
+/// fraction (three halves); values that overflow `u16` are no fraction.
+fn parse_duration_fraction(w: &str) -> Option<Duration> {
+    let (text, dotted) = match w.strip_suffix('.') {
+        Some(text) => (text, true),
+        None => (w, false),
+    };
+    let mut parts = text.split('/');
+    let num: u32 = parts.next()?.parse().ok()?;
+    let den: u32 = parts.next()?.parse().ok()?;
     if parts.next().is_some() {
         return None; // More than one `/`.
     }
-    Some(Duration::new(num, den))
+    let (num, den) = if dotted {
+        (num.checked_mul(3)?, den.checked_mul(2)?)
+    } else {
+        (num, den)
+    };
+    Some(Duration::new(
+        u16::try_from(num).ok()?,
+        u16::try_from(den).ok()?,
+    ))
 }
 
 /// Parse a repetition count word: one or more ASCII digits followed by a
@@ -940,12 +1029,12 @@ fn parse_chord_tones(spec: &str) -> Option<Vec<i16>> {
     spec.split('_').map(parse_signed_i16_word).collect()
 }
 
-fn note_expr(tok: NoteTok) -> Expr {
-    Expr::Literal(Literal::Notes(vec![tok]))
+fn note_expr(tok: NoteTok, duration: Option<NoteDuration>) -> Expr {
+    Expr::Literal(Literal::Notes(vec![tok], duration))
 }
 
-fn notes_expr(toks: Vec<NoteTok>) -> Expr {
-    Expr::Literal(Literal::Notes(toks))
+fn notes_expr(toks: Vec<NoteTok>, duration: Option<NoteDuration>) -> Expr {
+    Expr::Literal(Literal::Notes(toks, duration))
 }
 
 fn chord_expr(spec: Vec<i16>, inner: Expr) -> Expr {
@@ -977,10 +1066,13 @@ mod tests {
         let mul = parse("1").unwrap();
         assert_eq!(
             mul.exprs(),
-            &[Expr::Literal(Literal::Notes(vec![NoteTok {
-                degree: 1,
-                accidental: 0
-            }]))]
+            &[Expr::Literal(Literal::Notes(
+                vec![NoteTok {
+                    degree: 1,
+                    accidental: 0
+                }],
+                None
+            ))]
         );
     }
 
@@ -1013,7 +1105,7 @@ mod tests {
             mul.exprs(),
             &[
                 note(-1, -1),
-                Expr::Literal(Literal::Notes(vec![n(3, 1), n(-7, 0)])),
+                Expr::Literal(Literal::Notes(vec![n(3, 1), n(-7, 0)], None)),
             ]
         );
         // The degree must fit i16, like MIL indices.
@@ -1039,7 +1131,13 @@ mod tests {
         // Repetition heads (`0x`) and the pause (`-`) are not notes.
         assert!(parse("0x 1").is_ok());
         assert!(parse("-").is_ok());
-        assert!(parse("0/4 1").is_ok()); // a zero duration is fine
+        // A duration shorthand is a note with its own duration: `0/4` is
+        // the zeroth note with a shorthand, the same dedicated error. A
+        // zero *duration* block is `len 0/4 a` (the fraction is a raw
+        // `num/den` word there, so a zero numerator is fine).
+        let err = parse("0/4").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(parse("len 0/4 1").is_ok());
     }
 
     #[test]
@@ -1053,20 +1151,23 @@ mod tests {
         let mul = parse("1_3_5").unwrap();
         assert_eq!(
             mul.exprs(),
-            &[Expr::Literal(Literal::Notes(vec![
-                NoteTok {
-                    degree: 1,
-                    accidental: 0
-                },
-                NoteTok {
-                    degree: 3,
-                    accidental: 0
-                },
-                NoteTok {
-                    degree: 5,
-                    accidental: 0
-                },
-            ]))]
+            &[Expr::Literal(Literal::Notes(
+                vec![
+                    NoteTok {
+                        degree: 1,
+                        accidental: 0
+                    },
+                    NoteTok {
+                        degree: 3,
+                        accidental: 0
+                    },
+                    NoteTok {
+                        degree: 5,
+                        accidental: 0
+                    },
+                ],
+                None
+            ))]
         );
     }
 
@@ -1075,20 +1176,23 @@ mod tests {
         let mul = parse("1_3b_5").unwrap();
         assert_eq!(
             mul.exprs(),
-            &[Expr::Literal(Literal::Notes(vec![
-                NoteTok {
-                    degree: 1,
-                    accidental: 0
-                },
-                NoteTok {
-                    degree: 3,
-                    accidental: -1
-                },
-                NoteTok {
-                    degree: 5,
-                    accidental: 0
-                },
-            ]))]
+            &[Expr::Literal(Literal::Notes(
+                vec![
+                    NoteTok {
+                        degree: 1,
+                        accidental: 0
+                    },
+                    NoteTok {
+                        degree: 3,
+                        accidental: -1
+                    },
+                    NoteTok {
+                        degree: 5,
+                        accidental: 0
+                    },
+                ],
+                None
+            ))]
         );
     }
 
@@ -1178,9 +1282,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_duration_wrapping_a_note() {
-        // 1/2 3
-        let mul = parse("1/2 3").unwrap();
+    fn parses_len_wrapping_a_note() {
+        // len 1/2 3 — the duration block head (roadmap.md): the fraction
+        // word is pushed to the Duration stack around the wrapped note.
+        let mul = parse("len 1/2 3").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
@@ -1188,6 +1293,84 @@ mod tests {
                 inner: Box::new(note(3, 0)),
             })]
         );
+        // The fraction may carry a numerator and a dot (a dotted fraction
+        // folds into three halves: `1/4.` is 1/4 + 1/8 = 3/8).
+        let mul = parse("len 3/8 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Context(c) => {
+                assert_eq!(c.pushes, vec![Push::Duration(Duration::new(3, 8))]);
+            }
+            other => panic!("expected a context, got {other:?}"),
+        }
+        let mul = parse("len 1/4. 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Context(c) => {
+                assert_eq!(c.pushes, vec![Push::Duration(Duration::new(3, 8))]);
+            }
+            other => panic!("expected a context, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_note_duration_shorthands() {
+        // roadmap.md: `1/4` is degree 1 with duration 1/4, `1_3_5/2` a chord
+        // with duration 1/2, `3/8.` degree 3 with a dotted eighth. The
+        // shorthand rides the literal, not a context.
+        let mul = parse("1/4").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Literal(Literal::Notes(
+                vec![n(1, 0)],
+                Some(NoteDuration::new(4, false))
+            ))]
+        );
+        let mul = parse("1_3_5/2").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Literal(Literal::Notes(
+                vec![n(1, 0), n(3, 0), n(5, 0)],
+                Some(NoteDuration::new(2, false))
+            ))]
+        );
+        let mul = parse("3/8.").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Literal(Literal::Notes(
+                vec![n(3, 0)],
+                Some(NoteDuration::new(8, true))
+            ))]
+        );
+        // Accidentals come before the shorthand; negative degrees carry it
+        // too; and the shorthand never eats a following expression.
+        let mul = parse("3b/4 -1/2").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[
+                Expr::Literal(Literal::Notes(
+                    vec![n(3, -1)],
+                    Some(NoteDuration::new(4, false))
+                )),
+                Expr::Literal(Literal::Notes(
+                    vec![n(-1, 0)],
+                    Some(NoteDuration::new(2, false))
+                )),
+            ]
+        );
+        // A shorthand word is a note, so it composes inside heads.
+        let mul = parse_with_prelude("M 1/4").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Chord(c) => {
+                assert_eq!(c.spec, vec![0, 4, 7]);
+                assert_eq!(
+                    *c.inner,
+                    Expr::Literal(Literal::Notes(
+                        vec![n(1, 0)],
+                        Some(NoteDuration::new(4, false))
+                    ))
+                );
+            }
+            other => panic!("expected a chord, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1290,13 +1473,13 @@ mod tests {
     #[test]
     fn parses_the_spec_dorian_example() {
         let text = "\
-dorian F5 tempo 60 1/4 {
-  1 1 1 3 2 2 2 4 3 3 2 2 1/2 1
+dorian F5 tempo 60 len 1/4 {
+  1 1 1 3 2 2 2 4 3 3 2 2 1/2
 }
 ";
         let mul = parse_with_prelude(text).unwrap();
-        // Inside the braces the trailing `1/2 1` is a duration context eating
-        // the final note; the outer heads nest right-associatively.
+        // Inside the braces the trailing `1/2` is a note with its own
+        // duration shorthand; the outer heads nest right-associatively.
         let inner = Expr::Sequence(vec![
             note(1, 0),
             note(1, 0),
@@ -1310,10 +1493,10 @@ dorian F5 tempo 60 1/4 {
             note(3, 0),
             note(2, 0),
             note(2, 0),
-            Expr::Context(Context {
-                pushes: vec![Push::Duration(Duration::new(1, 2))],
-                inner: Box::new(note(1, 0)),
-            }),
+            Expr::Literal(Literal::Notes(
+                vec![n(1, 0)],
+                Some(NoteDuration::new(2, false)),
+            )),
         ]);
         let expected = Expr::Context(Context {
             pushes: vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())],
@@ -1354,8 +1537,8 @@ G major {
     fn parses_the_spec_concurrent_example() {
         let text = "\
 [
-  C4 1/4 { 1 1 4 4 5 5 4 - 4 4 3 3 2 2 1 - }
-  C3 1/2 { I   ii  iii ii  iii ii  I   ii  }
+  C4 len 1/4 { 1 1 4 4 5 5 4 - 4 4 3 3 2 2 1 - }
+  C3 len 1/2 { I   ii  iii ii  iii ii  I   ii  }
 ]
 ";
         // `I`/`ii` are prelude constants (major/minor triads on the degree).
@@ -1433,10 +1616,12 @@ G major {
     #[test]
     fn rejects_a_head_with_no_argument() {
         // Built-in heads; prelude names error the same way (see
-        // `prelude_heads_need_an_argument`).
+        // `prelude_heads_need_an_argument`). `1/4` is no longer a head —
+        // it is a note with its own duration — so the duration block head
+        // `len` stands in for it here.
         assert!(parse("Scale 0_2_4_7_9").is_err());
         assert!(parse("Chord 1_3").is_err());
-        assert!(parse("1/4").is_err());
+        assert!(parse("len 1/4").is_err());
         assert!(parse("F5").is_err());
         assert!(parse("tempo 60").is_err());
     }
@@ -1456,9 +1641,22 @@ G major {
 
     #[test]
     fn rejects_malformed_fractions() {
-        assert!(parse("1/4/5 1").is_err()); // more than one `/`
+        // Note duration shorthands: only `/` + digits + optional `.`.
+        assert!(parse("1/4/5").is_err()); // more than one `/`
         assert!(parse("1/ 1").is_err()); // empty denominator
-        assert!(parse("/4 1").is_err()); // empty numerator
+        assert!(parse("1/").is_err()); // empty denominator
+        assert!(parse("/4 1").is_err()); // no note before the slash
+        assert!(parse("1/x").is_err()); // not digits
+        assert!(parse("1/4..").is_err()); // one dot at most
+        assert!(parse("1/70000").is_err()); // denominator fits u16
+        assert!(parse("3x/4 1").is_err()); // repetition heads take no shorthand
+        // `len` fractions: `num/den`, optionally dotted.
+        assert!(parse("len").is_err());
+        assert!(parse("len 1").is_err()); // no fraction
+        assert!(parse("len abc 1").is_err());
+        assert!(parse("len -1/4 1").is_err()); // unsigned
+        assert!(parse("len 1/4/5 1").is_err()); // more than one `/`
+        assert!(parse("len 70000/1 1").is_err()); // numerator fits u16
     }
 
     // -- `let` definitions (Step 1 of functions-plan.md) --------------------
@@ -2064,7 +2262,7 @@ G major {
     fn repetition_wraps_one_expression_like_any_head() {
         // The wrapped expression is parsed like any head's argument: a head
         // nests inside a repetition...
-        let mul = parse("2x 1/4 1").unwrap();
+        let mul = parse("2x len 1/4 1").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Sequence(vec![
@@ -2079,7 +2277,7 @@ G major {
             ])]
         );
         // ...and a repetition inside a head.
-        let mul = parse("1/4 2x 1").unwrap();
+        let mul = parse("len 1/4 2x 1").unwrap();
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
@@ -2134,11 +2332,10 @@ G major {
             mul.exprs(),
             &[Expr::Context(Context {
                 pushes: vec![Push::Inversion(-2)],
-                inner: Box::new(Expr::Literal(Literal::Notes(vec![
-                    n(1, 0),
-                    n(3, 0),
-                    n(5, 0)
-                ]))),
+                inner: Box::new(Expr::Literal(Literal::Notes(
+                    vec![n(1, 0), n(3, 0), n(5, 0)],
+                    None
+                ))),
             })]
         );
         let mul = parse("inv 0 1").unwrap();
@@ -2155,7 +2352,7 @@ G major {
     fn inv_wraps_one_expression_like_any_head() {
         // `inv` eats exactly one following expression; a head nests inside
         // it, and an inversion inside a head compiles inside it.
-        let mul = parse("1/4 inv 2 1").unwrap();
+        let mul = parse("len 1/4 inv 2 1").unwrap();
         match &mul.exprs()[0] {
             Expr::Context(c) => {
                 assert_eq!(c.pushes, vec![Push::Duration(Duration::new(1, 4))]);
@@ -2216,7 +2413,7 @@ G major {
         let err = parse("inv abc 1").unwrap_err();
         assert!(err.contains("expects a whole number"), "{err}");
         assert!(parse("inv 3x 1").is_err()); // a repetition word is no count
-        assert!(parse("inv 1/4 1").is_err()); // ... nor a duration fraction
+        assert!(parse("inv 1/4 1").is_err()); // ... nor a note word
         assert!(parse("inv 32768 1").is_err()); // i16 range
         // The keyword is case-sensitive, like `Scale`/`Chord`.
         assert!(parse("INV 1 1").is_err());
@@ -2303,7 +2500,7 @@ G major {
         let err = parse("arp abc 1").unwrap_err();
         assert!(err.contains("expects a degree"), "{err}");
         assert!(parse("arp 3x 1").is_err()); // a repetition word is no degree
-        assert!(parse("arp 1/4 1").is_err()); // ... nor a duration fraction
+        assert!(parse("arp 1/4 1").is_err()); // ... nor a note word
         assert!(parse("arp 3b 1").is_err()); // no accidentals on the degree
         assert!(parse("arp 32768 1").is_err()); // i16 range
         // ... and the zeroth degree does not exist in MUL, like the zeroth
@@ -2369,6 +2566,6 @@ G major {
     }
 
     fn note(degree: i16, accidental: i8) -> Expr {
-        Expr::Literal(Literal::Notes(vec![NoteTok { degree, accidental }]))
+        Expr::Literal(Literal::Notes(vec![NoteTok { degree, accidental }], None))
     }
 }

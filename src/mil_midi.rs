@@ -31,6 +31,9 @@
 //!   picked note). It also pushes the identity chord, so the wrapped notes
 //!   play as bare scale notes instead of expanding into the source chord
 //!   again; `POP Chord` and `POP Scale` restore the context.
+//! - Note durations: each event lasts the Duration stack top, unless it
+//!   carries its own `/<den>[.]` shorthand (roadmap.md), which overrides
+//!   the stack for that event (a dotted note is base + base/2).
 //! - Fixed note-on velocity ([`VELOCITY`]); note-off uses velocity 0.
 //! - The default tempo is emitted as a set-tempo meta event at tick 0 on
 //!   track 0; tempo changes are emitted globally at the current position.
@@ -245,13 +248,19 @@ impl State {
         let chord = invert_chord(self.top_chord(), self.top_inversion());
         let tonic = self.top_tonic();
         let octave = self.top_octave();
-        let duration = u32::from(self.top_duration());
+        let stack_duration = u32::from(self.top_duration());
         let track = self.current_track;
         let channel = self.channel();
         for event in events {
             let tick = self.positions[track];
+            // A note's own duration shorthand overrides the Duration stack
+            // (roadmap.md); plain notes and pauses take the stack value.
+            let duration = match event {
+                PlayEvent::Notes(_, Some(duration)) => u32::from(duration.to_256ths()),
+                PlayEvent::Notes(_, None) | PlayEvent::Pause => stack_duration,
+            };
             match event {
-                PlayEvent::Notes(notes) => {
+                PlayEvent::Notes(notes, _) => {
                     // Chord expansion: every played note sounds as a chord —
                     // the note itself renders through the scale (the root),
                     // the chord tones are constant semitone offsets on top.
@@ -523,6 +532,58 @@ mod tests {
                 tempo(0, 600_000),
                 on(Channel::Ch1, 64, 60),
                 off(Channel::Ch1, 128, 60)
+            ]
+        );
+    }
+
+    #[test]
+    fn note_duration_shorthand_overrides_the_stack() {
+        // roadmap.md: a note's own duration overrides the Duration stack.
+        // `PLAY 0/2 2`: the half note lasts 128 ticks (the stack default
+        // 64 is overridden), then degree 2 takes the stack value again.
+        let midi = compile(&parse("PLAY 0/2 2\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 128, 60),
+                on(Channel::Ch1, 128, 64),
+                off(Channel::Ch1, 192, 64),
+            ]
+        );
+    }
+
+    #[test]
+    fn dotted_note_durations_add_half() {
+        // `1/8.` is 1/8 + 1/16 = 48 ticks (roadmap.md).
+        let midi = compile(&parse("PLAY 0/8. 0\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 48, 60),
+                on(Channel::Ch1, 48, 60),
+                off(Channel::Ch1, 112, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shorthand_duration_also_moves_pauses_and_followers() {
+        // The event's duration advances the track position: a shorthand
+        // note followed by a pause and another note (stack duration).
+        let midi = compile(&parse("PLAY 0/2 - 0\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 128, 60),
+                // The pause takes the stack duration (64): 128 -> 192.
+                on(Channel::Ch1, 192, 60),
+                off(Channel::Ch1, 256, 60),
             ]
         );
     }

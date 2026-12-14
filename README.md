@@ -87,7 +87,9 @@ usage error.
   (`major`, `dorian`, ...), pitch names (`F5` → Tonic + Octave), `tempo 60`,
   `Instrument <n>` (a General MIDI program number — the primitive
   `--from-soundfont` extracts soundfont presets into), and durations
-  (`1/4`, `1/2` ... fractions of a whole note).
+  (`len 1/4` ... fractions of a whole note). Notes and chords can also
+  carry their own duration as a `/`-suffix shorthand (`1/4`, `1_3_5/2`,
+  `3/8.`), which overrides the Duration stack for that event.
 - Top-level `let` items define constants and functions as parse-time sugar
   (`let m7 a = Chord 0_3_7_10 a`). The built-in prelude
   (`src/mul/prelude.mul`, always loaded for MUL inputs) uses them for the
@@ -103,7 +105,7 @@ PUSH Scale 0_2_4_5_7_9_11  PUSH Tonic 5   set a stack value (scales are `_`-join
 PUSH Chord 0_3_7            set the chord stack (semitone offsets; expands every played note)
 PUSH Inversion 1            re-voice the chord (lowest tone up an octave per count)
 POP Duration                pop a stack (defaults are never popped)
-PLAY 0_2b_4 - 7            play notes/pauses on the current track
+PLAY 0/4 0_2b_4 - 7        play notes/pauses; a note can carry its own /duration
 SYNC 0 1 2                 sync track positions to their maximum
 ```
 
@@ -114,7 +116,7 @@ The `examples/` directory holds fixtures with their expected MIL output
 
 | Fixture | Shows |
 |---|---|
-| `twinkle.mul` | Twinkle Twinkle Little Star in F major: contexts (`major`, `F5`, `tempo`, `1/4`) and a trailing long note (`1/2 1`). |
+| `twinkle.mul` | Twinkle Twinkle Little Star in F major: contexts (`major`, `F5`, `tempo`, `len 1/4`) and a trailing long note (`1/2`). |
 | `chords.mul` | Chord syntax: `_`-joined notes (`1_3_5`), a wrapped `M7` chord, and a minor chord (`m 2`). |
 | `duet.mul` | Concurrency: the SPEC's `[ ... ]` example — a melody and a chord progression (I ii iii ...) on separate tracks, synced around the block. |
 | `prelude.mul` | Prelude vocabulary: a `harmonic-minor` phrase using prelude chord names (`m7`, `Dom7#9`, `sus4`) and a degree constant (`I`). |
@@ -137,7 +139,7 @@ definitions file):
 
 ```
 mlc --from-soundfont examples/Super.Small.Font.sf2 -o instruments.mul
-echo 'C4 1/4 MellowGrandPiano { 1 3 5 }' > song.mul
+echo 'C4 len 1/4 MellowGrandPiano { 1 3 5 }' > song.mul
 mlc instruments.mul song.mul -o song.mid
 ```
 

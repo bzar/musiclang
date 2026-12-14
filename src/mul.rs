@@ -24,7 +24,7 @@
 //! rather than strings. Chord specs are resolved too: they are plain semitone
 //! offsets above the root, so `--ast` dumps stay readable.
 
-use crate::mil::Scale;
+use crate::mil::{NoteDuration, Scale};
 
 pub mod parser;
 
@@ -133,7 +133,7 @@ pub struct Arp {
 
 /// A context expression: pushes one or more stack values, wraps an inner
 /// expression, then pops them (in reverse). Examples: `dorian`, `major`,
-/// `tempo 60`, `F5`, `1/4`.
+/// `tempo 60`, `F5`, `len 1/4`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
     /// Stack values to push before the inner expression, in order. Most
@@ -156,7 +156,9 @@ pub enum Push {
     Octave(u8),
     /// `tempo 60` — BPM.
     Tempo(u16),
-    /// `1/4`, `1/2`, ... — a note duration (a fraction of a whole note).
+    /// `len 1/4` — a note duration (a fraction of a whole note; the `len`
+    /// head, roadmap.md). A note's own `/den[.]` shorthand is not a push:
+    /// it rides the literal ([`Literal::Notes`]) instead.
     Duration(Duration),
     /// `inv N ...` — a chord inversion count (roadmap.md): the MIDI renderer
     /// moves the chord's lowest tone N octaves up (highest tone down for
@@ -176,8 +178,10 @@ pub enum Push {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Literal {
     /// One or more `_`-joined notes sounding together (a lone note is a
-    /// one-element vector).
-    Notes(Vec<NoteTok>),
+    /// one-element vector), with an optional duration shorthand of their own
+    /// (`1/4`, `1_3_5/2`, `3/8.`; roadmap.md). The shorthand overrides the
+    /// Duration stack for the event when the MIL is rendered.
+    Notes(Vec<NoteTok>, Option<NoteDuration>),
     /// `-` — a pause lasting the current Duration.
     Pause,
 }
@@ -262,10 +266,13 @@ mod tests {
     use super::*;
 
     fn note(degree: i16) -> Expr {
-        Expr::Literal(Literal::Notes(vec![NoteTok {
-            degree,
-            accidental: 0,
-        }]))
+        Expr::Literal(Literal::Notes(
+            vec![NoteTok {
+                degree,
+                accidental: 0,
+            }],
+            None,
+        ))
     }
 
     fn pause() -> Expr {
@@ -300,22 +307,25 @@ mod tests {
         assert_eq!(flat.accidental, -1);
 
         // A `_` chord is several NoteToks in one Literal.
-        let chord = Literal::Notes(vec![
-            NoteTok {
-                degree: 1,
-                accidental: 0,
-            },
-            NoteTok {
-                degree: 3,
-                accidental: -1,
-            },
-            NoteTok {
-                degree: 5,
-                accidental: 0,
-            },
-        ]);
+        let chord = Literal::Notes(
+            vec![
+                NoteTok {
+                    degree: 1,
+                    accidental: 0,
+                },
+                NoteTok {
+                    degree: 3,
+                    accidental: -1,
+                },
+                NoteTok {
+                    degree: 5,
+                    accidental: 0,
+                },
+            ],
+            None,
+        );
         match chord {
-            Literal::Notes(v) => {
+            Literal::Notes(v, duration) => {
                 assert_eq!(v.len(), 3);
                 assert_eq!(
                     v[1],
@@ -324,6 +334,7 @@ mod tests {
                         accidental: -1
                     }
                 );
+                assert_eq!(duration, None);
             }
             _ => panic!("expected a note literal"),
         }
@@ -379,10 +390,10 @@ mod tests {
 
     #[test]
     fn dorian_example_nests_contexts_right_associatively() {
-        // dorian F5 tempo 60 1/4 { 1 1 1 3 2 2 2 4 3 3 2 2 1/2 1 }
+        // dorian F5 tempo 60 len 1/4 { 1 1 1 3 2 2 2 4 3 3 2 2 1/2 }
         // Each context wraps the next; the innermost is the brace sequence.
-        // Inside the braces the trailing `1/2 1` is a duration context that
-        // eats the final note (a function takes exactly one following expr).
+        // Inside the braces the trailing `1/2` is a note with its own
+        // duration shorthand (roadmap.md), not a context.
         let inner = Expr::Sequence(vec![
             note(1),
             note(1),
@@ -396,7 +407,13 @@ mod tests {
             note(3),
             note(2),
             note(2),
-            ctx(vec![Push::Duration(Duration::new(1, 2))], note(1)),
+            Expr::Literal(Literal::Notes(
+                vec![NoteTok {
+                    degree: 1,
+                    accidental: 0,
+                }],
+                Some(NoteDuration::new(2, false)),
+            )),
         ]);
         let expr = ctx(
             vec![Push::Scale(Scale::from_spec("0_2_3_5_7_9_10").unwrap())],

@@ -29,7 +29,7 @@ In addition each Track has a current position.
 
 The `PUSH <stack> <value>` and `POP <stack>` statement push/pop values to/from each stack.
 
-The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specified track, each note expanded into the chord on top of the Chord stack, re-voiced by the Inversion stack top. See "Note notation" for specifics.
+The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specified track, each note expanded into the chord on top of the Chord stack, re-voiced by the Inversion stack top. A note event may carry its own duration as a `/`-suffix shorthand (`0/4`, `0_2_4/2`, `2/8.`), which overrides the Duration stack for that event; see "Note durations" in the MUL format. See "Note notation" for specifics.
 
 The `ARP <n>` statement opens a chord scale (see "Chord scales" in the MUL format): it picks the nth note (a 0-based scale index, wrapping like note degrees) from the top Scale, expands it into the chord on top of the Chord stack, and pushes those notes as a new Scale — degree 1 of the new scale is the picked note — then pushes the identity chord, so the notes played around it sound as bare scale notes. Close the context with `POP Chord` and `POP Scale`.
 
@@ -42,8 +42,8 @@ The MUL text format represents a sequence of expressions that evaluate into MIL 
 A simple example of a MUL file would be
 
 ```
-dorian F5 tempo 60 1/4 {
-  1 1 1 3 2 2 2 4 3 3 2 2 1/2 1
+dorian F5 tempo 60 len 1/4 {
+  1 1 1 3 2 2 2 4 3 3 2 2 1/2
 }
 ```
 
@@ -55,10 +55,7 @@ PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
 PUSH Duration 64
-PLAY 0 0 0 2 1 1 1 3 2 2 1 1
-PUSH Duration 128
-PLAY 0
-POP Duration
+PLAY 0 0 0 2 1 1 1 3 2 2 1 1 0/2
 POP Duration
 POP Tempo
 POP Octave
@@ -167,6 +164,26 @@ Notes can be modified by a set number of semitones using `#` and `b` after the i
 
 `-` expresses a pause of the current note duration
 
+A note (or `_` chord) can carry its own duration as a `/`-suffix shorthand — `1/4`, `1_3_5/2`, `3/8.`; see "Note durations" below.
+
+### Note durations
+
+A note or chord carries its own duration as a suffix: `/` plus a denominator, with an optional `.` for a dotted note. `1/4` is degree 1 with duration 1/4, `1_3_5/2` the chord `1_3_5` with duration 1/2, and `3/8.` degree 3 with a dotted eighth (1/8 + 1/16). The suffix hangs off the whole event — for a `_` chord it follows the last note — and rides into the MIL event verbatim (`PLAY 0/4 0_2_4/2 2/8.`). When the MIL is rendered to MIDI, an event's own duration overrides the Duration stack; plain notes and pauses take the stack. The numerator is always one part.
+
+The duration *block* — pushing a duration around a whole expression — is the explicit `len` head. Its fraction word is `num/den`, optionally dotted:
+
+```MUL
+len 1/4 { 1 2 3 }
+```
+
+```MIL
+PUSH Duration 64
+PLAY 0 1 2
+POP Duration
+```
+
+The dot folds into the fraction: `len 1/4.` is a dotted quarter (1/4 + 1/8 = 3/8 of a whole note, 96 ticks). Like every head, `len` takes exactly one expression; the keyword is case-sensitive, like `inv`, `arp` and `tempo`.
+
 ### Chords
 
 If several notes are combined with `_` to form chords, they are evaluated with the same context.
@@ -271,7 +288,7 @@ compiles to the same MIL as the hand-written `Chord 0_3_7_10 { 1 4 5 1 }`.
 - A name with parameters is a *function*: each use consumes exactly as many following expressions as the function has parameters, substituted structurally for them.
 - Names are case-sensitive and start with a letter or `_`; `let` and `=` are reserved. A name must be defined before use (no recursion), duplicates are an error, and `let` items are top-level only.
 - Parameters shadow outer definitions and are leaves, not heads: the body of `let f a = a 1` is just `a` (the pitch A), with `1` a separate expression.
-- Heads need their argument, so `let q = 1/4` is a parse error; write `let q a = 1/4 a` instead.
+- Heads need their argument, so `let q = dorian` is a parse error; write `let q a = dorian a` instead.
 - There are no higher-order functions: `let g = f` fails for a function `f` (it wants an argument). Alias with eta-expansion: `let g a = f a`.
 - Substitution respects expression boundaries: a run of plain notes folds into a single `PLAY`, but a reference whose body is a compound expression (like `let c = { 1 3 5 }` used in `{ 1 c 3 }`) compiles as its own `PLAY`.
 
@@ -294,7 +311,7 @@ The base language has no scale or chord tables: `dorian`, `M7` and `I` are prelu
 
 ```MUL
 [
-  C4 1/4 { 1 1 4 4 5 5 4 - 4 4 3 3 2 2 1 - }
-  C3 1/2 { I   ii  iii ii  iii ii  I   ii  }
+  C4 len 1/4 { 1 1 4 4 5 5 4 - 4 4 3 3 2 2 1 - }
+  C3 len 1/2 { I   ii  iii ii  iii ii  I   ii  }
 ]
 ```

@@ -10,9 +10,10 @@
 //! value      := Scale: tone ("_" tone)* | Chord: tone ("_" tone)*
 //!             | Tonic: hexnumber | Inversion: ["-"] decimal
 //!             | other stacks: decimal
-//! play_event := pause | note ("_" note)*
+//! play_event := pause | note ("_" note)* [duration]
 //! pause      := "-" not followed by a digit
 //! note       := ["-"] decimal ("#" | "b")*
+//! duration   := "/" decimal ["."]
 //! tone       := ["-"] decimal
 //! degree     := ["-"] decimal
 //! ```
@@ -27,6 +28,12 @@
 //! is the chord-scale statement (roadmap.md): it picks the `degree`th scale
 //! note (the same 0-based signed index as a note), expands it into the top
 //! chord, and pushes the result as a Scale plus the identity chord.
+//!
+//! A note event may carry its own duration as a `/`-suffix shorthand —
+//! `/4` (quarter), `/8.` (dotted eighth; roadmap.md) — which overrides the
+//! Duration stack for that event when the MIL is rendered to MIDI. The
+//! shorthand hangs off the whole event: `0_2_4/2` is a chord with duration
+//! 1/2, the suffix following the `_`-joined notes.
 
 use nom::{
     IResult, Parser,
@@ -38,7 +45,7 @@ use nom::{
     sequence::{preceded, terminated},
 };
 
-use super::{Mil, Note, PlayEvent, Scale, Stack, Statement, Value};
+use super::{Mil, Note, NoteDuration, PlayEvent, Scale, Stack, Statement, Value};
 
 /// Parse MIL text into a [`Mil`] program.
 pub fn parse(text: &str) -> Result<Mil, String> {
@@ -204,9 +211,22 @@ fn chord_tone(input: &str) -> IResult<&str, i16> {
 fn play_event(input: &str) -> IResult<&str, PlayEvent> {
     alt((
         nom::combinator::map(pause, |_| PlayEvent::Pause),
-        nom::combinator::map(separated_list1(tag("_"), note), PlayEvent::Notes),
+        nom::combinator::map(
+            (separated_list1(tag("_"), note), opt(note_duration)),
+            |(notes, duration)| PlayEvent::Notes(notes, duration),
+        ),
     ))
     .parse(input)
+}
+
+/// A note event's duration shorthand: `/` + denominator + optional `.`
+/// (roadmap.md). The suffix overrides the Duration stack for the event when
+/// the MIL is rendered to MIDI; the numerator is always one part.
+fn note_duration(input: &str) -> IResult<&str, NoteDuration> {
+    let (input, _) = tag("/").parse(input)?;
+    let (input, den) = map_res(decimal, dec::<u16>).parse(input)?;
+    let (input, dotted) = opt(tag(".")).parse(input)?;
+    Ok((input, NoteDuration::new(den, dotted.is_some())))
 }
 
 /// A pause: a `-` not followed by a digit. A `-` before digits starts a
@@ -276,10 +296,13 @@ mod tests {
     use super::*;
 
     fn note(degree: i16) -> PlayEvent {
-        PlayEvent::Notes(vec![Note {
-            degree,
-            accidental: 0,
-        }])
+        PlayEvent::Notes(
+            vec![Note {
+                degree,
+                accidental: 0,
+            }],
+            None,
+        )
     }
 
     fn chord(degrees: &[i16]) -> PlayEvent {
@@ -291,6 +314,7 @@ mod tests {
                     accidental: 0,
                 })
                 .collect(),
+            None,
         )
     }
 
@@ -300,10 +324,7 @@ PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
 PUSH Duration 64
-PLAY 0 0 0 2 1 1 1 3 2 2 1 1
-PUSH Duration 128
-PLAY 0
-POP Duration
+PLAY 0 0 0 2 1 1 1 3 2 2 1 1 0/2
 POP Duration
 POP Tempo
 POP Octave
@@ -362,10 +383,14 @@ SYNC 0 1 2 3
                     note(2),
                     note(1),
                     note(1),
+                    PlayEvent::Notes(
+                        vec![Note {
+                            degree: 0,
+                            accidental: 0
+                        }],
+                        Some(NoteDuration::new(2, false)),
+                    ),
                 ]),
-                Statement::Push(Stack::Duration, Value::Duration(128)),
-                Statement::Play(vec![note(0)]),
-                Statement::Pop(Stack::Duration),
                 Statement::Pop(Stack::Duration),
                 Statement::Pop(Stack::Tempo),
                 Statement::Pop(Stack::Octave),
@@ -431,23 +456,35 @@ SYNC 0 1 2 3
         assert_eq!(
             mil.statements(),
             &[Statement::Play(vec![
-                PlayEvent::Notes(vec![Note {
-                    degree: 3,
-                    accidental: -1
-                }]),
-                PlayEvent::Notes(vec![Note {
-                    degree: 4,
-                    accidental: 1
-                }]),
-                PlayEvent::Notes(vec![Note {
-                    degree: 5,
-                    accidental: 2
-                }]),
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: 3,
+                        accidental: -1
+                    }],
+                    None
+                ),
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: 4,
+                        accidental: 1
+                    }],
+                    None
+                ),
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: 5,
+                        accidental: 2
+                    }],
+                    None
+                ),
                 PlayEvent::Pause,
-                PlayEvent::Notes(vec![Note {
-                    degree: 6,
-                    accidental: -2
-                }]),
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: 6,
+                        accidental: -2
+                    }],
+                    None
+                ),
             ])]
         );
     }
@@ -486,6 +523,80 @@ SYNC 0 1 2 3
         let emitted = crate::mil::emit::emit(&mil);
         assert_eq!(emitted, text, "emit(parse(text)) != text");
         assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
+    }
+
+    #[test]
+    fn parses_note_duration_shorthands() {
+        // roadmap.md: `1/4` is degree 1 with duration 1/4, `1_3_5/2` a chord
+        // with duration 1/2, `3/8.` degree 3 with a dotted eighth (in MIL
+        // degrees: `0/4`, `0_2_4/2`, `2/8.`).
+        let mil = parse("PLAY 0/4 2/8. 0_2_4/2 -1b/16\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Play(vec![
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: 0,
+                        accidental: 0
+                    }],
+                    Some(NoteDuration::new(4, false)),
+                ),
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: 2,
+                        accidental: 0
+                    }],
+                    Some(NoteDuration::new(8, true)),
+                ),
+                PlayEvent::Notes(
+                    vec![
+                        Note {
+                            degree: 0,
+                            accidental: 0
+                        },
+                        Note {
+                            degree: 2,
+                            accidental: 0
+                        },
+                        Note {
+                            degree: 4,
+                            accidental: 0
+                        },
+                    ],
+                    Some(NoteDuration::new(2, false)),
+                ),
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: -1,
+                        accidental: -1
+                    }],
+                    Some(NoteDuration::new(16, false)),
+                ),
+            ])]
+        );
+    }
+
+    #[test]
+    fn note_durations_round_trip() {
+        let text = "PLAY 0/4 1_3_5/2 3/8. -1b/16 0/1\n";
+        let mil = parse(text).unwrap();
+        let emitted = crate::mil::emit::emit(&mil);
+        assert_eq!(emitted, text, "emit(parse(text)) != text");
+        assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
+    }
+
+    #[test]
+    fn rejects_malformed_note_durations() {
+        // The shorthand is `/` + digits + optional `.`; anything else is a
+        // parse error (the leftover text fails the statement parser).
+        assert!(parse("PLAY 0/\n").is_err());
+        assert!(parse("PLAY 0/.\n").is_err());
+        assert!(parse("PLAY 0/x\n").is_err());
+        assert!(parse("PLAY 0/4.5\n").is_err());
+        assert!(parse("PLAY 0/70000\n").is_err()); // u16 range
+        assert!(parse("PLAY 0/4/8\n").is_err()); // one `/` only
+        // A pause takes the stack Duration; it has no shorthand.
+        assert!(parse("PLAY -/4\n").is_err());
     }
 
     #[test]

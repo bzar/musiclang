@@ -298,15 +298,62 @@ pub struct Note {
 /// One element of a `PLAY`: simultaneous notes (a chord), or a pause.
 ///
 /// A `PLAY` statement is a time sequence of events, each lasting the current
-/// Duration. In MIL text, `_` joins the notes that sound together (a chord).
-/// The notes are absolute scale indices; the Chord stack expansion happens
-/// at render time (see [`Value::Chord`]).
+/// Duration — unless the event carries its own [`NoteDuration`] shorthand,
+/// which overrides the stack (roadmap.md). In MIL text, `_` joins the notes
+/// that sound together (a chord). The notes are absolute scale indices; the
+/// Chord stack expansion happens at render time (see [`Value::Chord`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayEvent {
-    /// One or more notes sounding together (a chord when more than one).
-    Notes(Vec<Note>),
+    /// One or more notes sounding together (a chord when more than one),
+    /// with an optional duration shorthand of their own.
+    Notes(Vec<Note>, Option<NoteDuration>),
     /// A pause: advances the track position by the current Duration.
     Pause,
+}
+
+/// A note's own duration, written as a shorthand fraction of a whole note:
+/// a `/` and a denominator, with an optional `.` for a dotted note
+/// (roadmap.md). The shorthand hangs off a note or chord — the numerator is
+/// always one part — and overrides the Duration stack for that event when
+/// the MIL is rendered to MIDI.
+///
+/// `1/4` is a quarter note, `1/2` a half, and `1/8.` a dotted eighth
+/// (1/8 + 1/16). Unlike the Duration stack (a plain count of 256ths), the
+/// fraction survives a text round trip as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteDuration {
+    /// Denominator: how many parts make a whole note (`4` = quarter note).
+    pub den: u16,
+    /// Dotted (a `.` suffix): the duration grows by half its value
+    /// (`1/8.` = 1/8 + 1/16).
+    pub dotted: bool,
+}
+
+impl NoteDuration {
+    /// The shorthand `/{den}` or `/{den}.` duration.
+    pub fn new(den: u16, dotted: bool) -> NoteDuration {
+        NoteDuration { den, dotted }
+    }
+
+    /// The duration in 256ths of a whole note (the MIL Duration unit),
+    /// rounded down. A dotted note is three halves (1/den + 1/(2·den) =
+    /// 3/(2·den)); a zero denominator yields 0.
+    pub fn to_256ths(&self) -> u16 {
+        if self.den == 0 {
+            return 0;
+        }
+        let (num, den) = if self.dotted {
+            (3u32, u32::from(self.den) * 2)
+        } else {
+            (1u32, u32::from(self.den))
+        };
+        (num * 256 / den) as u16
+    }
+
+    /// The shorthand text, slash included: `/4`, `/8.`.
+    pub fn to_text(&self) -> String {
+        format!("/{}{}", self.den, if self.dotted { "." } else { "" })
+    }
 }
 
 /// A MIL statement.
@@ -491,22 +538,41 @@ mod tests {
     }
 
     #[test]
+    fn note_durations_resolve_to_256ths() {
+        assert_eq!(NoteDuration::new(4, false).to_256ths(), 64); // quarter
+        assert_eq!(NoteDuration::new(2, false).to_256ths(), 128); // half
+        assert_eq!(NoteDuration::new(1, false).to_256ths(), 256); // whole
+        assert_eq!(NoteDuration::new(8, false).to_256ths(), 32); // eighth
+        assert_eq!(NoteDuration::new(8, true).to_256ths(), 48); // dotted eighth: 32 + 16
+        assert_eq!(NoteDuration::new(4, true).to_256ths(), 96); // dotted quarter: 64 + 32
+        assert_eq!(NoteDuration::new(0, false).to_256ths(), 0); // zero denominator
+        assert_eq!(NoteDuration::new(4, false).to_text(), "/4");
+        assert_eq!(NoteDuration::new(8, true).to_text(), "/8.");
+    }
+
+    #[test]
     fn mil_container() {
         let mil = Mil::from_iter([
             Statement::Push(Stack::Tonic, Value::Tonic(5)),
-            Statement::Play(vec![PlayEvent::Notes(vec![Note {
-                degree: 0,
-                accidental: 0,
-            }])]),
+            Statement::Play(vec![PlayEvent::Notes(
+                vec![Note {
+                    degree: 0,
+                    accidental: 0,
+                }],
+                None,
+            )]),
         ]);
         assert_eq!(mil.statements().len(), 2);
         assert_eq!(Mil::default().statements(), &[] as &[Statement]);
         assert_eq!(
             mil.statements()[1],
-            Statement::Play(vec![PlayEvent::Notes(vec![Note {
-                degree: 0,
-                accidental: 0,
-            }])])
+            Statement::Play(vec![PlayEvent::Notes(
+                vec![Note {
+                    degree: 0,
+                    accidental: 0,
+                }],
+                None,
+            )])
         );
     }
 }

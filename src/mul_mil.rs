@@ -9,7 +9,9 @@
 //! - Notes convert from 1-based MUL degrees to 0-based MIL degrees: a
 //!   positive degree `n` becomes `n - 1`, a negative degree passes through
 //!   unchanged (`-1` is the note before the tonic on both sides); `_`
-//!   literals become one multi-note `PLAY` event.
+//!   literals become one multi-note `PLAY` event. A note duration shorthand
+//!   (`1/4`, `1_3_5/2`, `3/8.`; roadmap.md) rides the MIL event and
+//!   overrides the Duration stack at render time.
 //! - Chord expressions push their spec — root-relative semitone offsets,
 //!   exact intervals independent of the scale — onto the Chord stack,
 //!   compile the inner expression, and pop. The expansion of played notes
@@ -124,10 +126,15 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
 
 /// MIL events for one literal: MUL counts from 1 (there is no zeroth note),
 /// so positive degrees shift down by one and negative degrees pass through.
-/// Degrees beyond `i16` are rejected by the MUL parser.
+/// Degrees beyond `i16` are rejected by the MUL parser. A note duration
+/// shorthand (`1/4`, `1_3_5/2`, `3/8.`; roadmap.md) rides the event and
+/// overrides the Duration stack at render time.
 fn literal_events(lit: &Literal) -> Vec<PlayEvent> {
     match lit {
-        Literal::Notes(toks) => vec![PlayEvent::Notes(toks.iter().map(mil_note).collect())],
+        Literal::Notes(toks, duration) => vec![PlayEvent::Notes(
+            toks.iter().map(mil_note).collect(),
+            *duration,
+        )],
         Literal::Pause => vec![PlayEvent::Pause],
     }
 }
@@ -233,10 +240,13 @@ mod tests {
     }
 
     fn note_expr(degree: i16) -> Expr {
-        Expr::Literal(Literal::Notes(vec![NoteTok {
-            degree,
-            accidental: 0,
-        }]))
+        Expr::Literal(Literal::Notes(
+            vec![NoteTok {
+                degree,
+                accidental: 0,
+            }],
+            None,
+        ))
     }
 
     // -- Golden tests: every MIL output block in SPEC.md -------------------
@@ -245,8 +255,8 @@ mod tests {
     fn golden_dorian_example() {
         let text = compile_to_text(
             "\
-dorian F5 tempo 60 1/4 {
-  1 1 1 3 2 2 2 4 3 3 2 2 1/2 1
+dorian F5 tempo 60 len 1/4 {
+  1 1 1 3 2 2 2 4 3 3 2 2 1/2
 }
 ",
         );
@@ -258,10 +268,7 @@ PUSH Tonic 5
 PUSH Octave 5
 PUSH Tempo 60
 PUSH Duration 64
-PLAY 0 0 0 2 1 1 1 3 2 2 1 1
-PUSH Duration 128
-PLAY 0
-POP Duration
+PLAY 0 0 0 2 1 1 1 3 2 2 1 1 0/2
 POP Duration
 POP Tempo
 POP Octave
@@ -363,7 +370,7 @@ SYNC 0 1 2 3
             ("let f a = m a\nf 1", "m 1"),
             ("let f a = M7 a\nf 1", "M7 1"),
             ("let f a = F5 a\nf 1", "F5 1"),
-            ("let f a = 1/4 a\nf 1", "1/4 1"),
+            ("let f a = len 1/4 a\nf 1", "len 1/4 1"),
             ("let f a = tempo 60 a\nf 1", "tempo 60 1"),
         ] {
             assert_eq!(compile_to_text(sugar), compile_to_text(plain), "{sugar}");
@@ -582,7 +589,7 @@ SYNC 0 1 2 3
         assert_eq!(compile_to_text("0x { 1 }"), "");
         // A repetition inside a context compiles inside it.
         assert_eq!(
-            compile_to_text("1/4 2x 1"),
+            compile_to_text("len 1/4 2x 1"),
             "PUSH Duration 64\nPLAY 0 0\nPOP Duration\n"
         );
         // Multi-digit counts work like any count.
@@ -741,14 +748,46 @@ POP Chord
     }
 
     #[test]
-    fn duration_contexts_convert_to_256ths() {
+    fn len_contexts_convert_to_256ths() {
+        // `len fraction a` is the duration block (roadmap.md): the fraction
+        // is pushed to the Duration stack around `a`.
         assert_eq!(
-            compile_to_text("1/4 1"),
+            compile_to_text("len 1/4 1"),
             "PUSH Duration 64\nPLAY 0\nPOP Duration\n"
         );
         assert_eq!(
-            compile_to_text("1/2 1"),
+            compile_to_text("len 1/2 1"),
             "PUSH Duration 128\nPLAY 0\nPOP Duration\n"
+        );
+        // The fraction may carry a numerator and a dot (a dotted fraction
+        // folds into three halves: `1/4.` is 1/4 + 1/8 = 3/8 = 96 ticks).
+        assert_eq!(
+            compile_to_text("len 3/8 1"),
+            "PUSH Duration 96\nPLAY 0\nPOP Duration\n"
+        );
+        assert_eq!(
+            compile_to_text("len 1/4. 1"),
+            "PUSH Duration 96\nPLAY 0\nPOP Duration\n"
+        );
+    }
+
+    #[test]
+    fn note_duration_shorthands_ride_the_events() {
+        // roadmap.md: `1/4` is degree 1 with duration 1/4, `1_3_5/2` a chord
+        // with duration 1/2, `3/8.` a dotted eighth. The shorthand rides the
+        // MIL event (MIL degrees are 0-based); no Duration push is involved.
+        assert_eq!(compile_to_text("1/4"), "PLAY 0/4\n");
+        assert_eq!(compile_to_text("1_3_5/2"), "PLAY 0_2_4/2\n");
+        assert_eq!(compile_to_text("3/8."), "PLAY 2/8.\n");
+        // Accidentals and negative degrees carry the shorthand too.
+        assert_eq!(compile_to_text("3b/4"), "PLAY 2b/4\n");
+        assert_eq!(compile_to_text("-1/2"), "PLAY -1/2\n");
+        // Shorthands fold into the run like any literal.
+        assert_eq!(compile_to_text("1/4 1/2 3"), "PLAY 0/4 0/2 2\n");
+        // A shorthand composes inside heads like any note.
+        assert_eq!(
+            compile_to_text("M 1/4"),
+            "PUSH Chord 0_4_7\nPLAY 0/4\nPOP Chord\n"
         );
     }
 
@@ -909,8 +948,8 @@ POP Track
         let text = compile_to_text(
             "\
 [
-  C4 1/4 { 1 1 4 4 5 5 4 - 4 4 3 3 2 2 1 - }
-  C3 1/2 { I   ii  iii ii  iii ii  I   ii  }
+  C4 len 1/4 { 1 1 4 4 5 5 4 - 4 4 3 3 2 2 1 - }
+  C3 len 1/2 { I   ii  iii ii  iii ii  I   ii  }
 ]
 ",
         );
@@ -975,7 +1014,7 @@ SYNC 0 1 2
     #[test]
     fn empty_contexts_still_bracket() {
         assert_eq!(
-            compile_to_text("1/4 { }"),
+            compile_to_text("len 1/4 { }"),
             "PUSH Duration 64\nPOP Duration\n"
         );
         // An empty bracket just SYNCs the current track with itself.
@@ -1104,20 +1143,24 @@ SYNC 0 1 2
         for text in [
             "",
             "1 3 5",
-            "dorian F5 tempo 60 1/4 { 1 1 1 3 2 2 2 4 3 3 2 2 1/2 1 }",
+            "dorian F5 tempo 60 len 1/4 { 1 1 1 3 2 2 2 4 3 3 2 2 1/2 }",
             "G major { 1 3 5 }",
             "[ 1 3 5 ]",
             "[ [ 1 2 ] 3 ]",
             "[ { } ]",
             "M7 { 1 4 5 1 }",
             "1_3_5 M7 { 1 4 5 1 } m 2",
-            "[ C4 1/4 { 1 - } C3 1/2 { I ii } ]",
+            "[ C4 len 1/4 { 1 - } C3 len 1/2 { I ii } ]",
+            // Note duration shorthands (roadmap.md).
+            "1/4 3/8. 1_3_5/2 -1/2",
+            "len 1/4. 1",
+            "len 0/4 1",
             // `let`-containing programs (functions-plan.md Step 1).
             "let q = { 1 3 5 }\nq",
             "let c = 1\nc 2",
             "let f a = dorian a\nf { 1 2 }",
             "let f a = M [ 1 2 ]\nf 1",
-            "let f a = tempo 60 1/4 a\nf { 1 2 3 }",
+            "let f a = tempo 60 len 1/4 a\nf { 1 2 3 }",
             // `Scale`/`Chord` heads (functions-plan.md Step 2).
             "Scale 0_2_4_7_9 { 1 2 3 }",
             "Chord 0_3_7_10 { 1 - 5 }",
