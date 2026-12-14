@@ -113,9 +113,31 @@ const PRELUDE: &str = include_str!("prelude.mul");
 /// seed the scope, then the user text is parsed against it. Redefining a
 /// prelude name is an error.
 pub fn parse_with_prelude(text: &str) -> Result<Mul, String> {
+    parse_with_prelude_multi(&[("", text)])
+}
+
+/// Parse several MUL sources in order against one shared scope (roadmap.md
+/// multi-file processing): the prelude's `let` definitions seed the scope,
+/// then each source is parsed in turn, so `let` bindings from earlier
+/// sources are visible to later ones. The result is the combined program —
+/// the concatenation of each source's top-level expressions.
+///
+/// Each source is a `(name, text)` pair; `name` appears only in error
+/// messages, and only when several sources are parsed together (a single
+/// source keeps the bare error). Duplicate names across sources are
+/// rejected like any other duplicates, and prelude names stay reserved in
+/// every source.
+pub fn parse_with_prelude_multi(sources: &[(&str, &str)]) -> Result<Mul, String> {
     let mut scope = Scope::default();
     parse_inner(PRELUDE, &mut scope).map_err(|e| format!("prelude: {e}"))?;
-    let exprs = parse_inner(text, &mut scope)?;
+    let multi = sources.len() > 1;
+    let mut exprs = Vec::new();
+    for (name, text) in sources {
+        match parse_inner(text, &mut scope) {
+            Ok(mut file_exprs) => exprs.append(&mut file_exprs),
+            Err(err) => return Err(if multi { format!("{name}: {err}") } else { err }),
+        }
+    }
     Ok(Mul::new(exprs))
 }
 
@@ -1580,6 +1602,64 @@ G major {
         );
         // User duplicates still error against the shared scope.
         assert!(parse_with_prelude("let x = 1\nlet x = 2").is_err());
+    }
+
+    // -- Multi-file processing (roadmap.md) ----------------------------------
+
+    #[test]
+    fn multi_source_parses_sources_in_order_with_a_shared_scope() {
+        // `let` definitions from earlier sources are visible to later ones;
+        // the combined AST is the concatenation of the sources' expressions.
+        let mul = parse_with_prelude_multi(&[
+            ("a.mul", "let riff a = M7 a\nlet c = { 1 3 5 }"),
+            ("b.mul", "riff 1\nc\n"),
+        ])
+        .unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[
+                chord(maj7_spec(), note(1, 0)),
+                Expr::Sequence(vec![note(1, 0), note(3, 0), note(5, 0)]),
+            ]
+        );
+        // A single source behaves exactly like `parse_with_prelude`.
+        assert_eq!(
+            parse_with_prelude_multi(&[("", "let q = { 1 3 5 }\nq")])
+                .unwrap()
+                .exprs(),
+            parse_with_prelude("let q = { 1 3 5 }\nq").unwrap().exprs()
+        );
+    }
+
+    #[test]
+    fn multi_source_rejects_references_to_later_definitions() {
+        // Processing is in order: a name defined in a later source is an
+        // unknown word in an earlier one.
+        let err = parse_with_prelude_multi(&[("a.mul", "xyzzy 1"), ("b.mul", "let xyzzy a = M a")])
+            .unwrap_err();
+        assert!(err.contains("unknown word `xyzzy`"), "{err}");
+        // ... and the error names the offending source.
+        assert!(err.starts_with("a.mul: "), "{err}");
+    }
+
+    #[test]
+    fn multi_source_rejects_duplicates_across_sources() {
+        // Redefining an earlier source's name (or a prelude name) is an
+        // error, reported against the later source.
+        let err = parse_with_prelude_multi(&[("a.mul", "let q = 1"), ("b.mul", "let q = 2")])
+            .unwrap_err();
+        assert!(err.contains("already defined"), "{err}");
+        assert!(err.starts_with("b.mul: "), "{err}");
+        let err = parse_with_prelude_multi(&[("a.mul", "1"), ("b.mul", "let m7 = 1")]).unwrap_err();
+        assert!(err.contains("already defined"), "{err}");
+    }
+
+    #[test]
+    fn multi_source_single_source_errors_are_unprefixed() {
+        // One source keeps the bare parse error (no name prefix).
+        let err = parse_with_prelude_multi(&[("a.mul", "xyzzy")]).unwrap_err();
+        assert!(!err.contains("a.mul"), "{err}");
+        assert!(err.contains("unknown word `xyzzy`"), "{err}");
     }
 
     // -- Prelude (Step 3 of functions-plan.md) ---------------------------------

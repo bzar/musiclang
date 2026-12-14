@@ -8,6 +8,10 @@ You are building a compiler for MusicLang. The two representations of the langua
 - Compile MIL to MIDI: `mlc --from-mil song.mil`
 - Compile MUL directly to MIDI: `mlc song.mul`
 - `--from-mil` and `--to-mil` cannot be combined
+- Multiple input files are accepted and processed in order as one program:
+  MUL files share a single `let` scope, so later files see earlier files'
+  definitions; `-o` is required for multiple files (no default name), and
+  stdin (`-`) cannot be mixed with them
 - Set output file with `-o filename`,
   - If not provided, append the output extension to the input file name
     (`song.mul` → `song.mul.mid`)

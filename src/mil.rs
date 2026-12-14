@@ -406,7 +406,10 @@ mod tests {
             Scale::from_spec("0_2_3_5_7_9_10").unwrap().to_spec(),
             "0_2_3_5_7_9_10"
         );
-        assert_eq!(Scale::from_spec("0_2_4_5_7_9_11").unwrap(), Scale::default());
+        assert_eq!(
+            Scale::from_spec("0_2_4_5_7_9_11").unwrap(),
+            Scale::default()
+        );
         assert!(Scale::from_spec("").is_none());
         assert!(Scale::from_spec("0G4").is_none());
         assert!(Scale::from_spec("0_2_b").is_none());

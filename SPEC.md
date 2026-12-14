@@ -261,6 +261,11 @@ compiles to the same MIL as the hand-written `Chord 0_3_7_10 { 1 4 5 1 }`.
 
 Prelude names are reserved: a user file redefining one is an error.
 
+`mlc` accepts several input files, processed in order against one shared
+scope: a `let` defined in one file is visible to the files after it, and
+redefining a name across files is an error. This lets songs be organized
+into chunks (`defs.mul` + `song.mul`) that share definitions.
+
 ### Prelude
 
 Every MUL file compiled by `mlc` is parsed against a built-in prelude (`src/mul/prelude.mul`), a list of `let` definitions covering the chord and scale vocabulary: 54 chords (`M`, `m`, `M7`, `m7`, `Dom7#9`, `sus4`, …), 31 scales (`major`, `dorian`, `harmonic-minor`, `major-pentatonic`, …), and the degree shorthands `I`–`VII`/`i`–`vii`.

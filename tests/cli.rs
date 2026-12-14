@@ -444,3 +444,138 @@ fn invalid_utf8_input_is_an_error() {
         run.stderr
     );
 }
+
+// -- Multi-file processing (roadmap.md) ----------------------------------------
+
+/// A unique temp directory for multi-file fixtures, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!("mlc-e2e-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    /// Write `contents` to `name` in the directory; returns its path string.
+    fn write(&self, name: &str, contents: &str) -> String {
+        let path = self.0.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn multi_file_shares_let_definitions_in_order() {
+    // `let` definitions from an earlier file are visible to later ones, and
+    // the files compile as one program.
+    let dir = TempDir::new("shared-let");
+    let defs = dir.write("defs.mul", "let riff a = M7 a\n");
+    let song = dir.write("song.mul", "riff 1\n");
+
+    let mil = run(&["--to-mil", &defs, &song, "-o", "-"], b"");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Chord 0_4_7_11
+PLAY 0
+POP Chord
+"
+    );
+
+    // And the combined program survives the MIDI path.
+    let midi = run(&[&defs, &song, "-o", "-"], b"");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+}
+
+#[test]
+fn multi_file_errors_name_the_failing_source() {
+    // A parse error in a later file is reported against that file (its
+    // line/column are within the file).
+    let dir = TempDir::new("error-source");
+    let first = dir.write("a.mul", "1 2 3\n");
+    let second = dir.write("b.mul", "let x = 1\nxyzzy\n");
+
+    let run = run(&["--to-mil", &first, &second, "-o", "-"], b"");
+    assert!(!run.success);
+    assert!(run.stderr.contains("b.mul"), "stderr: {}", run.stderr);
+    assert!(
+        run.stderr.contains("unknown word `xyzzy`"),
+        "stderr: {}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("line 2"), "stderr: {}", run.stderr);
+}
+
+#[test]
+fn multi_file_rejects_forward_and_duplicate_definitions() {
+    let dir = TempDir::new("definition-order");
+    // Processing is in order: a name defined in a later file is unknown
+    // in an earlier one.
+    let early = dir.write("early.mul", "riff 1\n");
+    let late = dir.write("late.mul", "let riff a = M7 a\n");
+    let fwd_run = run(&["--to-mil", &early, &late, "-o", "-"], b"");
+    assert!(!fwd_run.success);
+    assert!(
+        fwd_run.stderr.contains("unknown word `riff`"),
+        "stderr: {}",
+        fwd_run.stderr
+    );
+
+    // Redefining an earlier file's definition is an error.
+    let dup = dir.write("dup.mul", "let x = 1\n");
+    let dup2 = dir.write("dup2.mul", "let x = 2\n");
+    let dup_run = run(&["--to-mil", &dup, &dup2, "-o", "-"], b"");
+    assert!(!dup_run.success);
+    assert!(
+        dup_run.stderr.contains("already defined"),
+        "stderr: {}",
+        dup_run.stderr
+    );
+}
+
+#[test]
+fn multi_file_concatenates_mil_programs() {
+    // `--from-mil` with several files processes them in order as one
+    // statement list.
+    let dir = TempDir::new("mil-concat");
+    let first = dir.write("a.mil", "PLAY 0 1\n");
+    let second = dir.write("b.mil", "PLAY 2 3\n");
+    let run = run(&["--from-mil", &first, &second, "-o", "-"], b"");
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert_smf(&run.stdout);
+}
+
+#[test]
+fn multiple_files_require_an_output() {
+    // Several files have no single default output name.
+    let dir = TempDir::new("no-output");
+    let first = dir.write("a.mul", "1\n");
+    let second = dir.write("b.mul", "2\n");
+    let run = run(&[&first, &second], b"");
+    assert!(!run.success);
+    assert!(run.stderr.contains("-o"), "stderr: {}", run.stderr);
+    // ... and no default output file appears.
+    assert!(!dir.0.join("a.mul.mid").exists());
+}
+
+#[test]
+fn stdin_cannot_be_mixed_with_input_files() {
+    let dir = TempDir::new("stdin-mix");
+    let song = dir.write("song.mul", "1\n");
+    let run = run(&[&song, "-", "-o", "-"], TWINKLE_MUL.as_bytes());
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("cannot be mixed"),
+        "stderr: {}",
+        run.stderr
+    );
+}

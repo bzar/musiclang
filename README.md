@@ -16,10 +16,11 @@ and to keep the two compilers simple. The full language definition lives in
 ## Usage
 
 ```
-mlc [OPTIONS] [INPUT]
+mlc [OPTIONS] [INPUT]...
 
 Arguments:
-  [INPUT]  Input file to compile. Reads from stdin when omitted or `-`.
+  [INPUT]...  Input files to compile, processed in order. Reads from stdin
+              when omitted or `-`.
 
 Options:
   --to-mil     Output is MIL: compile MUL to MIL.
@@ -34,6 +35,11 @@ Options:
 - `mlc --from-mil song.mil` — MIL → MIDI.
 - `mlc song.mul` — MUL → MIDI directly.
 - `--from-mil` and `--to-mil` cannot be combined.
+- Several input files are processed in order as one program: MUL files
+  share a single `let` scope, so later files see earlier files'
+  definitions (`mlc defs.mul song.mul -o song.mid`). Since there is no
+  single default output name, `-o` is required for multiple files;
+  `-` (stdin) cannot be mixed with them.
 - Without `-o`, the output extension is **appended** to the input name
   (`song.mul` → `song.mul.mid`), so the input is never clobbered.
 - With no input file (or `-`), input is read from stdin and output written to

@@ -9,6 +9,13 @@
 //! inspected. Default output names append the output extension to the
 //! input name (`song.mul` -> `song.mul.mid`); stdin compiles to stdout.
 //!
+//! Several input files are accepted and processed in order
+//! (roadmap.md multi-file processing): MUL files share one `let` scope,
+//! so later files see earlier files' definitions, and the sources
+//! compile as one program. Because several files have no single default
+//! output name, `-o` is required then; `-` (stdin) cannot be mixed with
+//! input files.
+//!
 //! `--ast` is a debug mode (Step 9 of `plan.md`): it dumps the parsed MUL
 //! AST and the compiled MIL as text to stdout instead of compiling, and
 //! cannot be combined with `--from-mil`.
@@ -26,8 +33,9 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(name = "mlc", version, about = "MusicLang compiler")]
 pub struct Args {
-    /// Input file to compile. Reads from stdin when omitted or `-`.
-    pub input: Option<PathBuf>,
+    /// Input files to compile, processed in order (MUL files share one
+    /// `let` scope). Reads from stdin when omitted or `-`.
+    pub inputs: Vec<PathBuf>,
 
     /// Input is MIL: compile MIL to MIDI.
     #[arg(long)]
@@ -71,8 +79,9 @@ pub enum Output {
 /// Fully resolved compile job: what to read, what to write, what to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    /// `None` means read from stdin.
-    pub input: Option<PathBuf>,
+    /// The input sources in processing order; `None` means stdin. Exactly
+    /// one stdin source is allowed, and only as the sole input.
+    pub inputs: Vec<Option<PathBuf>>,
     pub output: Output,
     pub job: Job,
     /// Debug dump mode (`--ast`): output the MUL AST + compiled MIL text
@@ -85,6 +94,11 @@ pub struct Plan {
 /// The job is fully explicit: `--to-mil` is MUL -> MIL, `--from-mil` is
 /// MIL -> MIDI, no switches is MUL -> MIDI, and both switches together is
 /// an error. File extensions are not inspected.
+///
+/// Multiple input files are processed in order as one program (MUL files
+/// share one `let` scope). Since several files have no single default
+/// output name, `-o` is required then; `-` (stdin) cannot be mixed with
+/// input files.
 pub fn plan(args: &Args) -> Result<Plan, String> {
     if args.from_mil && args.to_mil {
         return Err("--from-mil and --to-mil cannot be combined".into());
@@ -100,11 +114,17 @@ pub fn plan(args: &Args) -> Result<Plan, String> {
         (true, true) => unreachable!("flag combination rejected above"),
     };
 
-    // No input file, or `-`: read from stdin.
-    let input = match args.input.as_deref() {
-        None => None,
-        Some(p) if p.as_os_str() == "-" => None,
-        Some(p) => Some(p.to_path_buf()),
+    // Inputs: no files means stdin. `-` is stdin too, but stdin is a
+    // single stream, so it cannot be mixed with input files.
+    let dashes = args.inputs.iter().filter(|p| p.as_os_str() == "-").count();
+    if dashes != 0 && dashes != args.inputs.len() {
+        return Err("`-` (stdin) cannot be mixed with input files".into());
+    }
+    let inputs: Vec<Option<PathBuf>> = if args.inputs.is_empty() || dashes == args.inputs.len() {
+        // No input file (or only `-`): read from stdin.
+        vec![None]
+    } else {
+        args.inputs.iter().map(|p| Some(p.clone())).collect()
     };
 
     let output = match args.output.as_deref() {
@@ -113,15 +133,24 @@ pub fn plan(args: &Args) -> Result<Plan, String> {
         // The AST dump is debug output: it goes to stdout even when the
         // input is a file, so no generated file appears by default.
         None if args.ast => Output::Stdout,
-        None => match input.as_deref() {
-            // No input file: stdin in, stdout out.
-            None => Output::Stdout,
-            Some(path) => Output::File(default_output_path(path, job)),
-        },
+        None => {
+            // Several files compile as one program, but there is no single
+            // input name to append the output extension to.
+            if inputs.iter().filter(|i| i.is_some()).count() > 1 {
+                return Err("multiple input files require an output (-o)".into());
+            }
+            match inputs.first() {
+                // No input file: stdin in, stdout out.
+                None => Output::Stdout,
+                // Unreachable `Some(None)`: stdin is always the sole source.
+                Some(Some(path)) => Output::File(default_output_path(path, job)),
+                Some(None) => Output::Stdout,
+            }
+        }
     };
 
     Ok(Plan {
-        input,
+        inputs,
         output,
         job,
         ast: args.ast,
@@ -156,46 +185,97 @@ pub fn main() -> ExitCode {
 
 fn run(args: &Args) -> Result<(), String> {
     let plan = plan(args)?;
-    let input = read_input(plan.input.as_deref())?;
+    let sources = read_sources(&plan.inputs)?;
     let output = if plan.ast {
-        dump_ast(&input)?
+        dump_ast(&sources)?
     } else {
-        compile(plan.job, &input)?
+        compile(&plan.job, &sources)?
     };
     write_output(&plan.output, &output)
 }
 
-/// Compile dispatch: parse the input in the job's source format and produce
+/// Read every input source in order as `(name, text)` pairs. The name is
+/// the file path (for error messages) or `-` for stdin.
+fn read_sources(inputs: &[Option<PathBuf>]) -> Result<Vec<(String, String)>, String> {
+    inputs
+        .iter()
+        .map(|input| match input {
+            None => {
+                let mut buf = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {e}"))?;
+                let text = as_text(&buf)?;
+                Ok(("-".to_string(), text.to_string()))
+            }
+            Some(path) => {
+                let bytes = fs::read(path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                let text = as_text(&bytes)?;
+                Ok((path.display().to_string(), text.to_string()))
+            }
+        })
+        .collect()
+}
+
+/// Compile dispatch: parse the sources in the job's source format and produce
 /// the job's output bytes. All three jobs share the MIL middle stage; only
 /// the endpoints differ (Step 8 of plan.md lands the MUL front end here).
 /// MUL inputs are parsed with the built-in prelude loaded (Step 3 of
-/// functions-plan.md); `--from-mil` is unaffected.
-fn compile(job: Job, input: &[u8]) -> Result<Vec<u8>, String> {
-    let text = as_text(input)?;
+/// functions-plan.md) and share one `let` scope across files (roadmap.md
+/// multi-file processing); `--from-mil` concatenates the parsed programs'
+/// statements in order.
+fn compile(job: &Job, sources: &[(String, String)]) -> Result<Vec<u8>, String> {
     match job {
         Job::MulToMil => {
-            let mul = crate::mul::parser::parse_with_prelude(text)?;
-            let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
+            let mil = compile_mul(sources)?;
             Ok(crate::mil::emit::emit(&mil).into_bytes())
         }
         Job::MulToMidi => {
-            let mul = crate::mul::parser::parse_with_prelude(text)?;
-            let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
+            let mil = compile_mul(sources)?;
             Ok(crate::mil_midi::compile(&mil).to_smf())
         }
         Job::MilToMidi => {
-            let mil = crate::mil::parser::parse(text)?;
+            let mil = compile_mil(sources)?;
             Ok(crate::mil_midi::compile(&mil).to_smf())
         }
     }
 }
 
+/// Parse the MUL sources in order (shared `let` scope) and compile them as
+/// one program.
+fn compile_mul(sources: &[(String, String)]) -> Result<crate::mil::Mil, String> {
+    let texts: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let mul = crate::mul::parser::parse_with_prelude_multi(&texts)?;
+    Ok(crate::mil::Mil::new(crate::mul_mil::compile(&mul)))
+}
+
+/// Parse the MIL sources in order and concatenate their statements into one
+/// program.
+fn compile_mil(sources: &[(String, String)]) -> Result<crate::mil::Mil, String> {
+    let multi = sources.len() > 1;
+    let mut statements = Vec::new();
+    for (name, text) in sources {
+        let mil = crate::mil::parser::parse(text)
+            .map_err(|e| if multi { format!("{name}: {e}") } else { e })?;
+        statements.extend(mil.statements().iter().cloned());
+    }
+    Ok(crate::mil::Mil::new(statements))
+}
+
 /// Debug dump (`--ast`, Step 9 of plan.md): the parsed MUL AST in Rust
 /// `Debug` form, followed by the compiled MIL as text. Parses with the
-/// prelude loaded, like the compile jobs.
-fn dump_ast(input: &[u8]) -> Result<Vec<u8>, String> {
-    let text = as_text(input)?;
-    let mul = crate::mul::parser::parse_with_prelude(text)?;
+/// prelude loaded, like the compile jobs, and shares one `let` scope
+/// across the sources.
+fn dump_ast(sources: &[(String, String)]) -> Result<Vec<u8>, String> {
+    let texts: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let mul = crate::mul::parser::parse_with_prelude_multi(&texts)?;
     let mil = crate::mil::Mil::new(crate::mul_mil::compile(&mul));
     Ok(format!("AST:\n{mul:#?}\nMIL:\n{}", crate::mil::emit::emit(&mil)).into_bytes())
 }
@@ -203,19 +283,6 @@ fn dump_ast(input: &[u8]) -> Result<Vec<u8>, String> {
 /// Validate input bytes as UTF-8 text.
 fn as_text(input: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(input).map_err(|e| format!("input is not valid UTF-8: {e}"))
-}
-
-fn read_input(input: Option<&Path>) -> Result<Vec<u8>, String> {
-    match input {
-        None => {
-            let mut buf = Vec::new();
-            std::io::stdin()
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("failed to read stdin: {e}"))?;
-            Ok(buf)
-        }
-        Some(path) => fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display())),
-    }
 }
 
 fn write_output(output: &Output, data: &[u8]) -> Result<(), String> {
@@ -240,7 +307,7 @@ mod tests {
     #[test]
     fn no_flags_is_mul_to_midi() {
         let plan = plan(&parse(&["mlc", "song.mul"])).unwrap();
-        assert_eq!(plan.input, Some("song.mul".into()));
+        assert_eq!(plan.inputs, vec![Some("song.mul".into())]);
         assert_eq!(plan.job, Job::MulToMidi);
         assert_eq!(plan.output, Output::File("song.mul.mid".into()));
     }
@@ -280,7 +347,7 @@ mod tests {
     #[test]
     fn stdin_defaults_to_stdout() {
         let plan = plan(&parse(&["mlc"])).unwrap();
-        assert_eq!(plan.input, None);
+        assert_eq!(plan.inputs, vec![None]);
         assert_eq!(plan.job, Job::MulToMidi);
         assert_eq!(plan.output, Output::Stdout);
     }
@@ -288,7 +355,7 @@ mod tests {
     #[test]
     fn stdin_dash_is_stdin() {
         let plan = plan(&parse(&["mlc", "-"])).unwrap();
-        assert_eq!(plan.input, None);
+        assert_eq!(plan.inputs, vec![None]);
         assert_eq!(plan.output, Output::Stdout);
     }
 
@@ -347,5 +414,48 @@ mod tests {
         // The dump needs a MUL AST; MIL input has none.
         let args = parse(&["mlc", "--ast", "--from-mil", "song.mil"]);
         assert!(plan(&args).is_err());
+    }
+
+    // -- Multi-file processing (roadmap.md) -----------------------------------
+
+    #[test]
+    fn multiple_inputs_are_kept_in_order() {
+        let plan = plan(&parse(&["mlc", "a.mul", "b.mul", "-o", "out.mid"])).unwrap();
+        assert_eq!(
+            plan.inputs,
+            vec![Some("a.mul".into()), Some("b.mul".into())]
+        );
+        assert_eq!(plan.job, Job::MulToMidi);
+        assert_eq!(plan.output, Output::File("out.mid".into()));
+    }
+
+    #[test]
+    fn multiple_inputs_require_an_output() {
+        // Several files compile as one program, but there is no single
+        // input name to append the output extension to.
+        let args = parse(&["mlc", "a.mul", "b.mul"]);
+        let err = plan(&args).unwrap_err();
+        assert!(err.contains("-o"), "{err}");
+        // With `-o -` (stdout) it is fine.
+        let plan = plan(&parse(&["mlc", "a.mul", "b.mul", "-o", "-"])).unwrap();
+        assert_eq!(plan.output, Output::Stdout);
+    }
+
+    #[test]
+    fn a_single_file_keeps_its_default_output() {
+        // Only several files lose the default; one file keeps appending.
+        let plan = plan(&parse(&["mlc", "a.mul"])).unwrap();
+        assert_eq!(plan.output, Output::File("a.mul.mid".into()));
+    }
+
+    #[test]
+    fn stdin_cannot_be_mixed_with_input_files() {
+        // stdin is a single stream: `-` alongside (or before) files is an
+        // error, while `-` alone stays stdin.
+        assert!(plan(&parse(&["mlc", "-", "a.mul"])).is_err());
+        assert!(plan(&parse(&["mlc", "a.mul", "-"])).is_err());
+        assert!(plan(&parse(&["mlc", "a.mul", "-", "b.mul"])).is_err());
+        let plan = plan(&parse(&["mlc", "-"])).unwrap();
+        assert_eq!(plan.inputs, vec![None]);
     }
 }
