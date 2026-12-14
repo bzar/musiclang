@@ -350,6 +350,130 @@ POP Tonic
     );
 }
 
+// -- Soundfont extraction (roadmap.md) ------------------------------------------
+
+/// The soundfont test fixture: Super Small 'Font by NitroShoe (CC BY 4.0),
+/// 129 presets — the 128 GM programs plus a drum set in bank 128.
+const SUPER_SMALL_FONT: &[u8] = include_bytes!("../examples/Super.Small.Font.sf2");
+
+#[test]
+fn soundfont_extraction_emits_preset_lets() {
+    let run = run(
+        &[
+            "--from-soundfont",
+            "examples/Super.Small.Font.sf2",
+            "-o",
+            "-",
+        ],
+        b"",
+    );
+    assert!(run.success, "stderr: {}", run.stderr);
+    let out = run.stdout_str();
+    // One `let` per preset, in font order, over the `Instrument` primitive.
+    assert!(out.starts_with("let MellowGrandPiano a = Instrument 0 a\n"));
+    assert!(out.contains("let BrightGrandPiano a = Instrument 1 a\n"));
+    // Names are PascalCased: punctuation and digits are folded in ...
+    assert!(out.contains("let ElectricOrgan1 a = Instrument 16 a\n"));
+    assert!(out.contains("let OohVoice a = Instrument 53 a\n"));
+    assert!(out.contains("let BassNLead a = Instrument 87 a\n"));
+    // ... and a digit-initial name gets the `Preset` prefix (MUL names
+    // start with a letter or `_`).
+    assert!(out.contains("let Preset5thSawtoothLead a = Instrument 86 a\n"));
+    // The fixture's last preset is the bank-128 drum set (its bank byte is
+    // dropped: MUL has no banks).
+    assert!(out.ends_with("let Drumset a = Instrument 0 a\n"));
+    // 129 presets: the EOP terminator is not one.
+    assert_eq!(out.lines().count(), 129);
+}
+
+#[test]
+fn extracted_lets_compile_and_select_instruments() {
+    let extract = run(
+        &[
+            "--from-soundfont",
+            "examples/Super.Small.Font.sf2",
+            "-o",
+            "-",
+        ],
+        b"",
+    );
+    assert!(extract.success, "stderr: {}", extract.stderr);
+
+    // The extracted file is valid MUL on its own: pure `let` definitions,
+    // which emit no MIL.
+    let mil = run(&["--to-mil"], &extract.stdout);
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert!(mil.stdout_str().trim().is_empty(), "{}", mil.stdout_str());
+
+    // A use of an extracted name selects its instrument ...
+    let mut program = extract.stdout.clone();
+    program.extend_from_slice(b"MellowGrandPiano 1\n");
+    let mil = run(&["--to-mil"], &program);
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Instrument 0
+PLAY 0
+POP Instrument
+"
+    );
+
+    // ... and survives the MIDI path.
+    let midi = run(&["-o", "-"], &program);
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+}
+
+#[test]
+fn soundfont_reads_stdin() {
+    // No input file: the soundfont comes from stdin, the MUL to stdout.
+    let from_file = run(
+        &[
+            "--from-soundfont",
+            "examples/Super.Small.Font.sf2",
+            "-o",
+            "-",
+        ],
+        b"",
+    );
+    let from_stdin = run(&["--from-soundfont"], SUPER_SMALL_FONT);
+    assert!(from_stdin.success, "stderr: {}", from_stdin.stderr);
+    assert_eq!(from_stdin.stdout, from_file.stdout);
+}
+
+#[test]
+fn soundfont_rejects_input_that_is_not_a_soundfont() {
+    let run = run(
+        &["--from-soundfont", "examples/twinkle.mul", "-o", "-"],
+        b"",
+    );
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("not a SoundFont"),
+        "stderr: {}",
+        run.stderr
+    );
+}
+
+#[test]
+fn soundfont_switches_are_exclusive() {
+    let run = run(
+        &[
+            "--from-soundfont",
+            "--from-mil",
+            "examples/Super.Small.Font.sf2",
+        ],
+        b"",
+    );
+    assert!(!run.success);
+    assert!(
+        run.stderr.contains("cannot be combined"),
+        "stderr: {}",
+        run.stderr
+    );
+}
+
 // -- stdin / stdout paths ----------------------------------------------------
 
 #[test]

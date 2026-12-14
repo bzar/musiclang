@@ -240,6 +240,22 @@ POP Tonic
 
 `ARP 0` picks degree 1 (the tonic, 0-based index 0), expands it into the M9 chord — C4, E4, G4, B4, D5 — and pushes `0_4_7_11_14` as the new Scale; the wrapped `1 2 3 4 5` walks that scale and plays exactly those notes. Like every head, `arp` takes exactly one expression as its argument; the degree word is a plain signed integer (no accidentals), and the keyword is case-sensitive, like `Scale`, `Chord` and `inv`.
 
+### Instruments
+
+The primitive `Instrument N <expr>` pushes a General MIDI program number onto the Instrument stack around the wrapped expression: the notes inside sound with program N. N is an unsigned decimal program number — MIDI programs run 0–127, and larger values clamp to the GM range when the MIL is rendered. Like `tempo`, it takes a number and then exactly one expression:
+
+```MUL
+Instrument 5 { 1 3 5 }
+```
+
+```MIL
+PUSH Instrument 5
+PLAY 0 2 4
+POP Instrument
+```
+
+The keyword is case-sensitive, like `Scale`, `Chord` and `inv`. `mlc --from-soundfont` generates one `let` definition per soundfont preset over this primitive (`let MellowGrandPiano a = Instrument 0 a`), so a song can name the soundfont's instruments instead of raw program numbers.
+
 ### `let` definitions
 
 Top-level `let` items define constants and functions as pure syntactic sugar: a use of a defined name is replaced by its body at parse time (substitution, not evaluation — the MIL never sees the sugar).

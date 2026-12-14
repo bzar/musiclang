@@ -25,6 +25,8 @@ Arguments:
 Options:
   --to-mil     Output is MIL: compile MUL to MIL.
   --from-mil   Input is MIL: compile MIL to MIDI.
+  --from-soundfont  Input is a SoundFont (sf2): extract one `let` definition
+                    per instrument preset into a MUL file.
   --ast        Debug: dump the MUL AST and compiled MIL as text to stdout.
   -o, --output <FILE>  Output file. Writes to stdout when `-`.
   -h, --help           Print help.
@@ -34,6 +36,10 @@ Options:
 - `mlc --to-mil song.mul` — MUL → MIL text.
 - `mlc --from-mil song.mil` — MIL → MIDI.
 - `mlc song.mul` — MUL → MIDI directly.
+- `mlc --from-soundfont font.sf2` — SoundFont → MUL: one
+  `let <Name> a = Instrument <n> a` per preset (names PascalCased), for use
+  as `Name <expr>` in songs. Exclusive with the other format switches;
+  takes exactly one soundfont (or stdin).
 - `--from-mil` and `--to-mil` cannot be combined.
 - Several input files are processed in order as one program: MUL files
   share a single `let` scope, so later files see earlier files'
@@ -79,7 +85,9 @@ usage error.
   the general `Scale <spec> <expr>` primitive (a `_`-joined list of
   root-relative semitone offsets, chord-like notation), scale names
   (`major`, `dorian`, ...), pitch names (`F5` → Tonic + Octave), `tempo 60`,
-  and durations (`1/4`, `1/2` ... fractions of a whole note).
+  `Instrument <n>` (a General MIDI program number — the primitive
+  `--from-soundfont` extracts soundfont presets into), and durations
+  (`1/4`, `1/2` ... fractions of a whole note).
 - Top-level `let` items define constants and functions as parse-time sugar
   (`let m7 a = Chord 0_3_7_10 a`). The built-in prelude
   (`src/mul/prelude.mul`, always loaded for MUL inputs) uses them for the
@@ -110,6 +118,7 @@ The `examples/` directory holds fixtures with their expected MIL output
 | `chords.mul` | Chord syntax: `_`-joined notes (`1_3_5`), a wrapped `M7` chord, and a minor chord (`m 2`). |
 | `duet.mul` | Concurrency: the SPEC's `[ ... ]` example — a melody and a chord progression (I ii iii ...) on separate tracks, synced around the block. |
 | `prelude.mul` | Prelude vocabulary: a `harmonic-minor` phrase using prelude chord names (`m7`, `Dom7#9`, `sus4`) and a degree constant (`I`). |
+| `Super.Small.Font.sf2` | A SoundFont for `--from-soundfont`: extracts one `let` per preset (see the credit below). |
 
 To hear a fixture, compile it to MIDI and play the result with any MIDI
 player (e.g. `timidity`, `fluidsynth`, or a DAW):
@@ -121,6 +130,22 @@ mlc examples/twinkle.mul -o twinkle.mid
 `duet.mid` has one SMF track per concurrent expression (format 1, channel =
 track index mod 16); notes are fixed-velocity (100) and the tempo comes from
 the Tempo stack (default 100 BPM).
+
+To extract a soundfont's instruments as MUL `let` definitions and use them
+in a song (MUL files share one `let` scope, so the extraction is just a
+definitions file):
+
+```
+mlc --from-soundfont examples/Super.Small.Font.sf2 -o instruments.mul
+echo 'C4 1/4 MellowGrandPiano { 1 3 5 }' > song.mul
+mlc instruments.mul song.mul -o song.mid
+```
+
+> **SoundFont credit.** `examples/Super.Small.Font.sf2` is *Super Small
+> 'Font* by **NitroShoe**, licensed under the
+> [Creative Commons Attribution 4.0 International License (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
+> It is included as a test case for `--from-soundfont`; attribution per the
+> license.
 
 ## Build and test
 
@@ -135,6 +160,8 @@ cargo fmt --check
 
 Dependencies: [clap](https://crates.io/crates/clap) (CLI),
 [nom](https://crates.io/crates/nom) (parsing),
+[soundfont](https://crates.io/crates/soundfont) (sf2 parsing for
+`--from-soundfont`),
 [wmidi](https://crates.io/crates/wmidi) (MIDI message encoding).
 
 ## Project layout
@@ -147,6 +174,7 @@ Dependencies: [clap](https://crates.io/crates/clap) (CLI),
 | `src/mil.rs`, `src/mil/parser.rs`, `src/mil/emit.rs` | MIL domain types + nom parser + text printer |
 | `src/mul_mil.rs` | Sans-io compiler: MUL AST → MIL statements |
 | `src/mil_midi.rs` | Sans-io compiler: MIL statements → MIDI events + SMF writer |
+| `src/soundfont.rs` | SoundFont (sf2) instrument extraction: presets → MUL `let` definitions |
 | `tests/cli.rs` | End-to-end tests driving the real binary |
 | `examples/` | Sample `.mul` files with golden `.mil` output |
 

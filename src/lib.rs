@@ -6,6 +6,7 @@ pub mod mil;
 pub mod mil_midi;
 pub mod mul;
 pub mod mul_mil;
+pub mod soundfont;
 
 /// Render a byte offset into `text` as a 1-based `line L, column C` string
 /// for parse error messages. Shared by the MUL and MIL parsers (Step 8 of

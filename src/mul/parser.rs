@@ -532,6 +532,28 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Tempo(tempo)], inner)))
         }
+        // `Instrument N a`: the program number is a raw word (not an
+        // expression), then exactly one wrapped expression. Compiles like any
+        // context: push Instrument N around `a`, pop after.
+        Some(WordKind::Instrument) => {
+            let input = skip_ws(input);
+            let number_start = input;
+            let (input, num) = word(input)?;
+            let instrument: u8 = match num.parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        number_start,
+                        "`Instrument` expects a program number",
+                    )));
+                }
+            };
+            let (input, inner) = head_arg(input, scope, params, w)?;
+            Ok((
+                input,
+                context_expr(vec![Push::Instrument(instrument)], inner),
+            ))
+        }
         Some(WordKind::Duration(dur)) => {
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Duration(dur)], inner)))
@@ -642,6 +664,9 @@ enum WordKind {
     /// repeated N times (roadmap.md).
     Repeat(u16),
     Tempo,
+    /// `Instrument` — a General MIDI program number word follows
+    /// (`Instrument N a`): N is pushed to the Instrument stack around `a`.
+    Instrument,
     Duration(Duration),
     Pitch {
         tonic: u8,
@@ -654,8 +679,8 @@ enum WordKind {
 /// complete expression (yet) or is malformed.
 ///
 /// The base language knows only the primitives: `Scale`/`Chord` heads,
-/// repetition counts (`3x`), `tempo`, pitch names, notes/durations/fractions,
-/// and pause. The chord and scale vocabulary (`M`, `m7`, `dorian`, `I`, ...) is
+/// `Instrument`, repetition counts (`3x`), `tempo`, pitch names,
+/// notes/durations/fractions, and pause. The chord and scale vocabulary (`M`, `m7`, `dorian`, `I`, ...) is
 /// prelude sugar resolved against the scope before this runs, so it never
 /// appears here.
 ///
@@ -666,15 +691,17 @@ fn classify_word(w: &str) -> Option<WordKind> {
     if w.eq_ignore_ascii_case("tempo") {
         return Some(WordKind::Tempo);
     }
-    // `Scale`/`Chord`/`inv`/`arp` (case-sensitive, Step 2 of functions-plan.md
-    // and roadmap.md); their spec/count/degree word is read next, as a raw
-    // word. Checked before pitch names so a `C`-initial word is not mistaken
-    // for a pitch (and `arp` is not mistaken for one starting with `A`).
+    // `Scale`/`Chord`/`inv`/`arp`/`Instrument` (case-sensitive, Step 2 of
+    // functions-plan.md and roadmap.md); their spec/count/degree/number word
+    // is read next, as a raw word. Checked before pitch names so a
+    // `C`-initial word is not mistaken for a pitch (and `arp` is not
+    // mistaken for one starting with `A`).
     match w {
         "Scale" => return Some(WordKind::Scale),
         "Chord" => return Some(WordKind::ChordSpec),
         "inv" => return Some(WordKind::Inv),
         "arp" => return Some(WordKind::Arp),
+        "Instrument" => return Some(WordKind::Instrument),
         _ => {}
     }
     let first = w.chars().next()?;
@@ -1177,6 +1204,35 @@ mod tests {
                 ])),
             })]
         );
+    }
+
+    #[test]
+    fn parses_instrument_wrapping_a_sequence() {
+        // Instrument 5 { 1 2 } — the shape the soundfont extraction emits
+        // inside its `let` bodies (`let X a = Instrument 5 a`).
+        let mul = parse("Instrument 5 { 1 2 }").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Instrument(5)],
+                inner: Box::new(Expr::Sequence(vec![note(1, 0), note(2, 0)])),
+            })]
+        );
+        // The keyword is case-sensitive, like `Scale`, `Chord`, and `inv`.
+        assert!(parse("instrument 5 1").is_err());
+        assert!(parse("INSTRUMENT 5 1").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_instrument() {
+        // The program number is required and must fit a u8 (MIDI programs
+        // are 0-127; the MIL value is a u8).
+        assert!(parse("Instrument").is_err());
+        assert!(parse("Instrument { 1 }").is_err());
+        assert!(parse("Instrument abc 1").is_err());
+        assert!(parse("Instrument -1 1").is_err());
+        assert!(parse("Instrument 256 1").is_err());
+        assert!(parse("Instrument 255 1").is_ok());
     }
 
     #[test]

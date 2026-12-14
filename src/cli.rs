@@ -5,9 +5,13 @@
 //!
 //! The compile job is fully explicit (plan.md decisions): `--to-mil` is
 //! MUL -> MIL, `--from-mil` is MIL -> MIDI, no switches is MUL -> MIDI,
-//! and both switches together is an error. File extensions are not
-//! inspected. Default output names append the output extension to the
-//! input name (`song.mul` -> `song.mul.mid`); stdin compiles to stdout.
+//! and both switches together is an error. `--from-soundfont` (roadmap.md)
+//! is the odd one out: its input is a binary sf2 soundfont and its output
+//! is MUL `let` definitions (one per preset), extracted by
+//! [`crate::soundfont`]; it is exclusive with the other format switches.
+//! File extensions are not inspected. Default output names append the
+//! output extension to the input name (`song.mul` -> `song.mul.mid`);
+//! stdin compiles to stdout.
 //!
 //! Several input files are accepted and processed in order
 //! (roadmap.md multi-file processing): MUL files share one `let` scope,
@@ -45,6 +49,11 @@ pub struct Args {
     #[arg(long)]
     pub to_mil: bool,
 
+    /// Input is a SoundFont (sf2) file: output is a MUL file with one
+    /// `let` definition per instrument preset (roadmap.md).
+    #[arg(long)]
+    pub from_soundfont: bool,
+
     /// Debug: dump the MUL AST and compiled MIL as text to stdout instead
     /// of compiling (takes precedence over `--to-mil`; cannot be combined
     /// with `--from-mil`).
@@ -65,6 +74,8 @@ pub enum Job {
     MulToMidi,
     /// MIL in, MIDI out (`--from-mil`).
     MilToMidi,
+    /// SoundFont (sf2) in, MUL `let` definitions out (`--from-soundfont`).
+    SoundfontToMul,
 }
 
 /// Where compiled output is written.
@@ -93,7 +104,9 @@ pub struct Plan {
 ///
 /// The job is fully explicit: `--to-mil` is MUL -> MIL, `--from-mil` is
 /// MIL -> MIDI, no switches is MUL -> MIDI, and both switches together is
-/// an error. File extensions are not inspected.
+/// an error. `--from-soundfont` is exclusive with the other format
+/// switches and takes exactly one soundfont file (or stdin). File
+/// extensions are not inspected.
 ///
 /// Multiple input files are processed in order as one program (MUL files
 /// share one `let` scope). Since several files have no single default
@@ -103,15 +116,25 @@ pub fn plan(args: &Args) -> Result<Plan, String> {
     if args.from_mil && args.to_mil {
         return Err("--from-mil and --to-mil cannot be combined".into());
     }
+    if args.from_soundfont && (args.from_mil || args.to_mil) {
+        return Err("--from-soundfont cannot be combined with --from-mil or --to-mil".into());
+    }
     if args.ast && args.from_mil {
         return Err("--ast dumps the MUL AST; it cannot be combined with --from-mil".into());
     }
-    let job = match (args.from_mil, args.to_mil) {
-        (true, false) => Job::MilToMidi,
-        (false, true) => Job::MulToMil,
-        // No switches: MUL in, MIDI out.
-        (false, false) => Job::MulToMidi,
-        (true, true) => unreachable!("flag combination rejected above"),
+    if args.ast && args.from_soundfont {
+        return Err("--ast dumps the MUL AST; it cannot be combined with --from-soundfont".into());
+    }
+    let job = if args.from_soundfont {
+        Job::SoundfontToMul
+    } else {
+        match (args.from_mil, args.to_mil) {
+            (true, false) => Job::MilToMidi,
+            (false, true) => Job::MulToMil,
+            // No switches: MUL in, MIDI out.
+            (false, false) => Job::MulToMidi,
+            (true, true) => unreachable!("flag combination rejected above"),
+        }
     };
 
     // Inputs: no files means stdin. `-` is stdin too, but stdin is a
@@ -126,6 +149,11 @@ pub fn plan(args: &Args) -> Result<Plan, String> {
     } else {
         args.inputs.iter().map(|p| Some(p.clone())).collect()
     };
+    // A soundfont is one binary file: there is nothing to concatenate or
+    // share across several (roadmap.md soundfont extraction).
+    if args.from_soundfont && inputs.iter().flatten().count() > 1 {
+        return Err("--from-soundfont takes exactly one soundfont file".into());
+    }
 
     let output = match args.output.as_deref() {
         Some(o) if o.as_os_str() == "-" => Output::Stdout,
@@ -164,6 +192,7 @@ fn default_output_path(input: &Path, job: Job) -> PathBuf {
     let ext = match job {
         Job::MulToMil => "mil",
         Job::MulToMidi | Job::MilToMidi => "mid",
+        Job::SoundfontToMul => "mul",
     };
     let mut name = input.as_os_str().to_os_string();
     name.push(".");
@@ -185,13 +214,35 @@ pub fn main() -> ExitCode {
 
 fn run(args: &Args) -> Result<(), String> {
     let plan = plan(args)?;
-    let sources = read_sources(&plan.inputs)?;
-    let output = if plan.ast {
+    let output = if plan.job == Job::SoundfontToMul {
+        // sf2 input is binary: it skips the text path (and its UTF-8
+        // validation) entirely.
+        let bytes = read_soundfont(&plan.inputs)?;
+        crate::soundfont::extract(&bytes)?.into_bytes()
+    } else if plan.ast {
+        let sources = read_sources(&plan.inputs)?;
         dump_ast(&sources)?
     } else {
+        let sources = read_sources(&plan.inputs)?;
         compile(&plan.job, &sources)?
     };
     write_output(&plan.output, &output)
+}
+
+/// Read the soundfont input as raw bytes. The plan guarantees a single
+/// source for `--from-soundfont` (stdin, or one file); sf2 files are
+/// binary, so no UTF-8 validation applies.
+fn read_soundfont(inputs: &[Option<PathBuf>]) -> Result<Vec<u8>, String> {
+    match inputs.iter().flatten().next() {
+        Some(path) => fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display())),
+        None => {
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed to read stdin: {e}"))?;
+            Ok(buf)
+        }
+    }
 }
 
 /// Read every input source in order as `(name, text)` pairs. The name is
@@ -239,6 +290,9 @@ fn compile(job: &Job, sources: &[(String, String)]) -> Result<Vec<u8>, String> {
             let mil = compile_mil(sources)?;
             Ok(crate::mil_midi::compile(&mil).to_smf())
         }
+        // Soundfont extraction has no text sources; `run` handles it before
+        // the text path is reached.
+        Job::SoundfontToMul => unreachable!("soundfont jobs are handled before compile"),
     }
 }
 
@@ -414,6 +468,42 @@ mod tests {
         // The dump needs a MUL AST; MIL input has none.
         let args = parse(&["mlc", "--ast", "--from-mil", "song.mil"]);
         assert!(plan(&args).is_err());
+    }
+
+    // -- Soundfont extraction (roadmap.md) ------------------------------------
+
+    #[test]
+    fn from_soundfont_extracts_soundfont_to_mul() {
+        let plan = plan(&parse(&["mlc", "--from-soundfont", "font.sf2"])).unwrap();
+        assert_eq!(plan.job, Job::SoundfontToMul);
+        // The default output appends the MUL extension, like every job.
+        assert_eq!(plan.output, Output::File("font.sf2.mul".into()));
+    }
+
+    #[test]
+    fn from_soundfont_is_exclusive_with_the_other_format_switches() {
+        let with_mil = parse(&["mlc", "--from-soundfont", "--from-mil", "font.sf2"]);
+        assert!(plan(&with_mil).is_err());
+        let with_to_mil = parse(&["mlc", "--from-soundfont", "--to-mil", "font.sf2"]);
+        assert!(plan(&with_to_mil).is_err());
+        // The AST dump needs MUL text; a soundfont is binary.
+        let with_ast = parse(&["mlc", "--from-soundfont", "--ast", "font.sf2"]);
+        assert!(plan(&with_ast).is_err());
+    }
+
+    #[test]
+    fn from_soundfont_takes_one_input() {
+        // A soundfont is a single binary file: several are an error ...
+        let many = parse(&["mlc", "--from-soundfont", "a.sf2", "b.sf2"]);
+        let err = plan(&many).unwrap_err();
+        assert!(err.contains("exactly one"), "{err}");
+        // ... while stdin (no input, or `-`) is fine and goes to stdout.
+        let bare = plan(&parse(&["mlc", "--from-soundfont"])).unwrap();
+        assert_eq!(bare.inputs, vec![None]);
+        assert_eq!(bare.output, Output::Stdout);
+        let dash = plan(&parse(&["mlc", "--from-soundfont", "-"])).unwrap();
+        assert_eq!(dash.inputs, vec![None]);
+        assert_eq!(dash.output, Output::Stdout);
     }
 
     // -- Multi-file processing (roadmap.md) -----------------------------------
