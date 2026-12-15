@@ -9,10 +9,28 @@
 //! via `copy_to_slice`; the SMF container itself (chunks, VLQ deltas, set
 //! tempo meta event) is written here, since wmidi has no file support.
 //!
-//! Conventions (decided in Step 4, recorded in plan.md):
-//! - SMF format 1: one SMF track per MIL track, MIDI channel = track index
-//!   mod 16, 64 ticks per quarter note (durations are in 256th notes, so
-//!   1 duration unit = 1 tick).
+//! Conventions (decided in Step 4, recorded in plan.md; the channel pool and
+//! binder replace the original track-index-mod-16 channel map):
+//! - SMF format 1: one SMF track per MIL track, 64 ticks per quarter note
+//!   (durations are in 256th notes, so 1 duration unit = 1 tick).
+//! - Channel pool: MIDI channels are bound to instruments at render time,
+//!   not to track numbers. Indices 0–8 and 10–15 form the melodic pool;
+//!   index 9 (GM channel 10) is reserved for percussion — a top instrument
+//!   with bank 128 (the GM/SF2 percussion bank) always binds it, and no
+//!   melodic instrument ever lands there (the surprise-drums fix: under the
+//!   old map, track 9 was the GM drum channel regardless of instrument).
+//!   A track binds its channel at its first `PLAY` under the top instrument:
+//!   keep the channel it already holds when that channel is bound to the
+//!   same instrument and quiet; else percussion merges onto channel 9; else
+//!   adopt the lowest-index quiet channel bound to the same instrument;
+//!   else rebind the track's own quiet melodic channel; else take the first
+//!   quiet (or fresh) pool channel; with none quiet, the channel that goes
+//!   quiet soonest (smallest end tick). When a bind changes a channel's
+//!   instrument, the bank select (CC0 = bank >> 7, CC32 = bank & 0x7F — the
+//!   standard 14-bit split) and the program change are emitted at the
+//!   `PLAY`'s tick. A fresh channel's binding `(0, 0)` equals the default
+//!   instrument, so default-instrument tracks emit nothing at start and
+//!   bank-0 GM output stays byte-identical.
 //! - Note numbers: the SPEC formula plus 12, clamped to 0..=127, so
 //!   Octave 4 = middle C = MIDI 60.
 //! - Chord expansion: every played note is rendered through the scale (the
@@ -37,11 +55,23 @@
 //! - Fixed note-on velocity ([`VELOCITY`]); note-off uses velocity 0.
 //! - The default tempo is emitted as a set-tempo meta event at tick 0 on
 //!   track 0; tempo changes are emitted globally at the current position.
-//!   Program changes are emitted per track when the Instrument top changes.
-//! - Tempo 0 is guarded (treated as 1 BPM); instruments above 127 clamp to
+//!   A `PUSH`/`POP Instrument` with no following `PLAY` emits nothing: the
+//!   instrument reaches the synth with the first `PLAY` that uses it.
+//! - Tempo 0 is guarded (treated as 1 BPM); programs above 127 clamp to
 //!   the GM range.
+//! - Concurrency: more than 15 concurrent distinct melodic instruments
+//!   share channels via the smallest-end-tick fallback (the same class of
+//!   limitation as the old mod-16 wrap, reached differently); concurrent
+//!   percussion tracks share channel 9 (GM itself has a single drum
+//!   channel). A mid-track instrument switch rebinds at the next `PLAY`,
+//!   so segments of one track may render on different channels. The quiet
+//!   checks assume emission order approximates time order across tracks
+//!   (true for compiled MIL: `SYNC` keeps tracks aligned and `PLAY`s
+//!   advance positions monotonically); hand-edited MIL with out-of-order
+//!   `SYNC`s could bind suboptimally — still valid SMF, worst case two
+//!   overlapping phrases share a channel.
 
-use wmidi::{Channel, MidiMessage, Note, ProgramNumber, U7, Velocity};
+use wmidi::{Channel, ControlFunction, MidiMessage, Note, ProgramNumber, U7, Velocity};
 
 use crate::mil::{Mil, PlayEvent, Scale, Stack, Statement, Value};
 
@@ -50,6 +80,32 @@ const VELOCITY: u8 = 100;
 
 /// Ticks per quarter note: 1 duration unit (256th note) = 1 tick.
 const TICKS_PER_QUARTER: u16 = 64;
+
+/// The MIDI channel reserved for percussion: index 9, GM channel 10. The
+/// GM/SF2 percussion bank (128) binds here and no melodic instrument ever
+/// lands on it (the channel pool, see the module docs).
+const PERCUSSION_CHANNEL: usize = 9;
+
+/// The GM/SF2 percussion bank: a top instrument with this bank is percussion
+/// and routes to [`PERCUSSION_CHANNEL`]. Banks 129 and up stay melodic (GM
+/// only defines 128 as percussion).
+const PERCUSSION_BANK: u16 = 128;
+
+/// The melodic pool in ascending index order: every channel except the
+/// percussion channel.
+const MELODIC_CHANNELS: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15];
+
+/// Per-MIDI-channel binder state: the instrument bound to the channel —
+/// `(bank, program)`, default `(0, 0)` — and the end tick of the last event
+/// rendered on it. A channel is *quiet* for a `PLAY` starting at or after
+/// its end tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChannelState {
+    /// The instrument currently bound to the channel.
+    binding: (u16, u8),
+    /// The end tick of the last event rendered on the channel.
+    last_end: u32,
+}
 
 /// A MIDI event at an absolute tick position within a track.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,8 +221,12 @@ struct State {
     positions: Vec<u32>,
     /// Events per MIL track (absolute ticks).
     tracks: Vec<Vec<Event>>,
-    /// Last emitted program number per MIL track.
-    programs: Vec<u8>,
+    /// Channel binder state per MIDI channel (the pool, see the module
+    /// docs): the bound instrument and the channel's last event end.
+    channels: Vec<ChannelState>,
+    /// The MIDI channel each MIL track is bound to for its next `PLAY`
+    /// (grows with the tracks; `None` until the track's first bind).
+    track_channels: Vec<Option<usize>>,
     /// The track `PLAY` writes to.
     current_track: usize,
     last_tempo: u16,
@@ -181,7 +241,13 @@ impl State {
                 .collect(),
             positions: vec![0],
             tracks: vec![Vec::new()],
-            programs: vec![0],
+            channels: (0..16)
+                .map(|_| ChannelState {
+                    binding: (0, 0),
+                    last_end: 0,
+                })
+                .collect(),
+            track_channels: vec![None],
             current_track: 0,
             last_tempo: 0,
         };
@@ -214,8 +280,10 @@ impl State {
         }
     }
 
-    /// After a PUSH/POP: follow the Track stack and emit tempo/program
-    /// changes.
+    /// After a PUSH/POP: follow the Track stack and emit tempo changes.
+    /// Instrument changes are not emitted here: the channel binder runs at
+    /// `PLAY` (the instrument reaches the synth with the first note that
+    /// uses it), so a push/pop with no following `PLAY` emits nothing.
     fn after_stack_change(&mut self) {
         let track = usize::from(self.top_track());
         self.ensure_track(track);
@@ -230,17 +298,6 @@ impl State {
                 microseconds_per_quarter: tempo_to_mpqn(tempo),
             });
         }
-
-        let instrument = self.top_instrument();
-        if instrument != self.programs[self.current_track] {
-            self.programs[self.current_track] = instrument;
-            let tick = self.positions[self.current_track];
-            let channel = self.channel();
-            self.tracks[self.current_track].push(Event::Message {
-                tick,
-                message: MidiMessage::ProgramChange(channel, program_value(instrument)),
-            });
-        }
     }
 
     fn play(&mut self, events: &[PlayEvent]) {
@@ -250,7 +307,11 @@ impl State {
         let octave = self.top_octave();
         let stack_duration = u32::from(self.top_duration());
         let track = self.current_track;
-        let channel = self.channel();
+        // The channel binder runs at PLAY (see the module docs): the track
+        // binds the channel its top instrument renders on, emitting the
+        // bank select and program change when the binding changes.
+        let channel = self.bind_channel(track, self.top_instrument());
+        let chan = channel_from_index(channel);
         for event in events {
             let tick = self.positions[track];
             // A note's own duration shorthand overrides the Duration stack
@@ -271,11 +332,11 @@ impl State {
                             let midi = note_value(root + i32::from(tone) + 12);
                             self.tracks[track].push(Event::Message {
                                 tick,
-                                message: MidiMessage::NoteOn(channel, midi, velocity_value()),
+                                message: MidiMessage::NoteOn(chan, midi, velocity_value()),
                             });
                             self.tracks[track].push(Event::Message {
                                 tick: tick + duration,
-                                message: MidiMessage::NoteOff(channel, midi, zero_velocity()),
+                                message: MidiMessage::NoteOff(chan, midi, zero_velocity()),
                             });
                         }
                     }
@@ -286,6 +347,120 @@ impl State {
                 }
             }
         }
+        // The bound channel goes quiet at the track's new position.
+        self.channels[channel].last_end = self.positions[track];
+    }
+
+    /// Bind the track's MIDI channel for a `PLAY` starting at the track's
+    /// current position (the channel pool, see the module docs):
+    ///
+    /// 1. keep the track's current channel when it is already bound to the
+    ///    instrument and quiet (no events) — the common case: consecutive
+    ///    expressions with the same instrument, and repeats of a block;
+    /// 2. percussion (bank 128) always merges onto the drum channel (GM has
+    ///    a single drum channel);
+    /// 3. otherwise adopt the lowest-index quiet channel bound to the same
+    ///    instrument;
+    /// 4. else rebind the track's own quiet melodic channel, else take the
+    ///    first quiet (or fresh) melodic pool channel;
+    /// 5. with no quiet melodic channel (more than 15 concurrent distinct
+    ///    melodic instruments), take the one that goes quiet soonest.
+    ///
+    /// When the bind changes the channel's instrument, the bank select and
+    /// program change are emitted at the `PLAY`'s tick.
+    fn bind_channel(&mut self, track: usize, instrument: (u16, u8)) -> usize {
+        let start = self.positions[track];
+        // 1. Keep: the track's channel, already bound to this instrument
+        //    and quiet.
+        if let Some(channel) = self.track_channels[track]
+            && self.channels[channel].binding == instrument
+            && self.channel_quiet(channel, start)
+        {
+            return channel;
+        }
+        let channel = if instrument.0 == PERCUSSION_BANK {
+            // 2. Percussion always binds the drum channel.
+            PERCUSSION_CHANNEL
+        } else if let Some(channel) = MELODIC_CHANNELS.iter().copied().find(|&channel| {
+            // 3. Same instrument, quiet: adopt the lowest-index such channel.
+            self.channels[channel].binding == instrument && self.channel_quiet(channel, start)
+        }) {
+            channel
+        } else if let Some(channel) = self.track_channels[track].filter(|&channel| {
+            // 4. Rebind: the track's own quiet melodic channel (the
+            //    percussion channel never takes a melodic instrument).
+            channel != PERCUSSION_CHANNEL && self.channel_quiet(channel, start)
+        }) {
+            channel
+        } else if let Some(channel) = MELODIC_CHANNELS
+            .iter()
+            .copied()
+            .find(|&channel| self.channel_quiet(channel, start))
+        {
+            // 5. Allocate: the first quiet (or fresh) pool channel.
+            channel
+        } else {
+            // 6. Exhaustion: the melodic channel that goes quiet soonest
+            //    (deterministic).
+            MELODIC_CHANNELS
+                .iter()
+                .copied()
+                .min_by_key(|&channel| self.channels[channel].last_end)
+                .expect("the melodic pool is never empty")
+        };
+        // A bind that changes the channel's instrument emits the bank
+        // select and program change at the PLAY's tick. A fresh channel's
+        // binding (0, 0) equals the default instrument, so default-instrument
+        // tracks emit nothing at start (bank-0 GM output stays identical).
+        if self.channels[channel].binding != instrument {
+            self.channels[channel].binding = instrument;
+            self.emit_instrument_change(track, channel, instrument, start);
+        }
+        self.track_channels[track] = Some(channel);
+        channel
+    }
+
+    /// Whether the channel is quiet for a `PLAY` starting at `start`: its
+    /// last event ends at or before the start.
+    fn channel_quiet(&self, channel: usize, start: u32) -> bool {
+        self.channels[channel].last_end <= start
+    }
+
+    /// Emit the messages that bind a channel to an instrument: the bank
+    /// select (CC0 = bank >> 7, CC32 = bank & 0x7F — the standard 14-bit
+    /// split used by SF2 players; bank 0 → (0, 0) is GM-correct) and the
+    /// program change. Both CCs go on every change (not only on bank
+    /// changes), to reset any bank state the synth may carry over from a
+    /// previous song. The events go on the binding track's event list.
+    fn emit_instrument_change(
+        &mut self,
+        track: usize,
+        channel: usize,
+        instrument: (u16, u8),
+        tick: u32,
+    ) {
+        let chan = channel_from_index(channel);
+        let (bank, program) = instrument;
+        self.tracks[track].push(Event::Message {
+            tick,
+            message: MidiMessage::ControlChange(
+                chan,
+                ControlFunction::BANK_SELECT,
+                U7::try_from((bank >> 7) as u8).expect("bank <= 16383 fits 7 bits"),
+            ),
+        });
+        self.tracks[track].push(Event::Message {
+            tick,
+            message: MidiMessage::ControlChange(
+                chan,
+                ControlFunction::BANK_SELECT_LSB,
+                U7::try_from((bank & 0x7F) as u8).expect("the low 7 bits fit"),
+            ),
+        });
+        self.tracks[track].push(Event::Message {
+            tick,
+            message: MidiMessage::ProgramChange(chan, program_value(program)),
+        });
     }
 
     /// `ARP <degree>` (roadmap.md): open the arpeggio context. Pick the
@@ -339,13 +514,7 @@ impl State {
         }
         self.positions.resize(track + 1, 0);
         self.tracks.resize(track + 1, Vec::new());
-        self.programs.resize(track + 1, 0);
-    }
-
-    /// MIDI channel for the current track: track index mod 16.
-    fn channel(&self) -> Channel {
-        Channel::from_index((self.current_track % 16) as u8)
-            .expect("track index mod 16 is a valid channel index")
+        self.track_channels.resize(track + 1, None);
     }
 
     fn top(&self, stack: Stack) -> &Value {
@@ -396,7 +565,7 @@ impl State {
             .expect("Tempo stack holds Tempo values")
     }
 
-    fn top_instrument(&self) -> u8 {
+    fn top_instrument(&self) -> (u16, u8) {
         self.top(Stack::Instrument)
             .as_instrument()
             .expect("Instrument stack holds Instrument values")
@@ -442,6 +611,11 @@ fn invert_chord(tones: &[i16], inversion: i16) -> Vec<i16> {
         }
     }
     tones
+}
+
+/// The MIDI channel for a pool index (0–15).
+fn channel_from_index(index: usize) -> Channel {
+    Channel::from_index(index as u8).expect("pool indices are 0–15")
 }
 
 /// SPEC formula plus 12 (so Octave 4 = middle C = MIDI 60), clamped to the
@@ -501,6 +675,17 @@ mod tests {
         Event::Message {
             tick,
             message: MidiMessage::ProgramChange(channel, U7::try_from(program).unwrap()),
+        }
+    }
+
+    fn cc(channel: Channel, tick: u32, function: u8, value: u8) -> Event {
+        Event::Message {
+            tick,
+            message: MidiMessage::ControlChange(
+                channel,
+                ControlFunction(U7::try_from(function).unwrap()),
+                U7::try_from(value).unwrap(),
+            ),
         }
     }
 
@@ -975,15 +1160,58 @@ mod tests {
 
     #[test]
     fn instrument_changes_emit_program_change() {
+        // The instrument reaches the synth with the first PLAY after the
+        // push: bank select (CC0 = bank >> 7, CC32 = bank & 0x7F) and the
+        // program change at the PLAY's tick, on the bound channel. A POP
+        // with no following PLAY emits nothing.
         let midi = compile(&parse("PUSH Instrument 5\nPLAY 0\nPOP Instrument\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
                 tempo(0, 600_000),
+                cc(Channel::Ch1, 0, 0, 0),
+                cc(Channel::Ch1, 0, 32, 0),
                 program(Channel::Ch1, 0, 5),
                 on(Channel::Ch1, 0, 60),
                 off(Channel::Ch1, 64, 60),
-                program(Channel::Ch1, 64, 0),
+            ]
+        );
+        // A mid-track instrument switch rebinds at the next PLAY (the
+        // channel is quiet by then): another bank/program emission.
+        let midi = compile(
+            &parse(
+                "PUSH Instrument 5\n\
+                 PLAY 0\n\
+                 PUSH Instrument 6\n\
+                 PLAY 0\n\
+                 PUSH Instrument 5\n\
+                 PLAY 0\n\
+                 POP Instrument\n\
+                 POP Instrument\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                cc(Channel::Ch1, 0, 0, 0),
+                cc(Channel::Ch1, 0, 32, 0),
+                program(Channel::Ch1, 0, 5),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 60),
+                // The switch to 6 rebinds the quiet channel ...
+                cc(Channel::Ch1, 64, 0, 0),
+                cc(Channel::Ch1, 64, 32, 0),
+                program(Channel::Ch1, 64, 6),
+                on(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 128, 60),
+                // ... and changing back to 5 rebinds it again.
+                cc(Channel::Ch1, 128, 0, 0),
+                cc(Channel::Ch1, 128, 32, 0),
+                program(Channel::Ch1, 128, 5),
+                on(Channel::Ch1, 128, 60),
+                off(Channel::Ch1, 192, 60),
             ]
         );
     }
@@ -1006,16 +1234,214 @@ mod tests {
         assert_eq!(midi.tracks.len(), 4);
         assert_eq!(midi.tracks[0], vec![tempo(0, 600_000)]);
         // Both notes start at tick 0 on their own tracks: they sound
-        // together after the SYNC. Track index mod 16 picks the channel.
+        // together after the SYNC. The channel binder gives each track the
+        // first quiet pool channel (pool order, not track index mod 16).
         assert_eq!(
             midi.tracks[1],
-            vec![on(Channel::Ch2, 0, 60), off(Channel::Ch2, 64, 60)]
+            vec![on(Channel::Ch1, 0, 60), off(Channel::Ch1, 64, 60)]
         );
         assert_eq!(
             midi.tracks[2],
-            vec![on(Channel::Ch3, 0, 64), off(Channel::Ch3, 64, 64)]
+            vec![on(Channel::Ch2, 0, 64), off(Channel::Ch2, 64, 64)]
         );
         assert_eq!(midi.tracks[3], vec![]);
+    }
+
+    // -- The channel pool (plans/channel-fix-plan.md) ---------------------------------
+
+    #[test]
+    fn quiet_same_instrument_reuse_keeps_one_channel() {
+        // Consecutive expressions with the same instrument land back on
+        // the same channel: the second PLAY keeps the quiet binding, so
+        // the bank/program emission happens once.
+        let midi = compile(
+            &parse(
+                "PUSH Instrument 42\n\
+                 PLAY 0\n\
+                 POP Instrument\n\
+                 PUSH Instrument 42\n\
+                 PLAY 0\n\
+                 POP Instrument\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                cc(Channel::Ch1, 0, 0, 0),
+                cc(Channel::Ch1, 0, 32, 0),
+                program(Channel::Ch1, 0, 42),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 60),
+                // The repeat keeps the quiet channel: no new emission.
+                on(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 128, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn overlapping_tracks_get_separate_channels() {
+        // Two concurrent tracks with the same instrument: the first
+        // phrase is not quiet when the second starts, so they get
+        // separate channels (the overlap rule).
+        let mil = parse(
+            "SYNC 0 1 2
+             PUSH Track 1
+             PUSH Instrument 42
+             PLAY 0
+             POP Instrument
+             POP Track
+             PUSH Track 2
+             PUSH Instrument 42
+             PLAY 0
+             POP Instrument
+             POP Track
+             SYNC 0 1 2
+             ",
+        )
+        .unwrap();
+        let midi = compile(&mil);
+        // Track 1 binds channel 0; track 2's tick-0 start is inside track
+        // 1's phrase (channel 0 ends at 64), so it takes channel 1.
+        assert_eq!(
+            midi.tracks[1],
+            vec![
+                cc(Channel::Ch1, 0, 0, 0),
+                cc(Channel::Ch1, 0, 32, 0),
+                program(Channel::Ch1, 0, 42),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 60),
+            ]
+        );
+        assert_eq!(
+            midi.tracks[2],
+            vec![
+                cc(Channel::Ch2, 0, 0, 0),
+                cc(Channel::Ch2, 0, 32, 0),
+                program(Channel::Ch2, 0, 42),
+                on(Channel::Ch2, 0, 60),
+                off(Channel::Ch2, 64, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn percussion_instruments_bind_the_drum_channel() {
+        // A bank-128 instrument (the GM/SF2 percussion bank) binds the
+        // reserved drum channel — index 9, Ch10 — with the 14-bit bank
+        // select (CC0 = 128 >> 7 = 1, CC32 = 0) and the program change.
+        let midi = compile(&parse("PUSH Instrument 128/0\nPLAY 0\nPOP Instrument\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                cc(Channel::Ch10, 0, 0, 1),
+                cc(Channel::Ch10, 0, 32, 0),
+                program(Channel::Ch10, 0, 0),
+                on(Channel::Ch10, 0, 60),
+                off(Channel::Ch10, 64, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_melodic_note_lands_on_the_drum_channel() {
+        // Regression for the surprise-drums bug (plans/channel-fix-plan.md): under
+        // the old track-index-mod-16 map, the track whose index is 9 (or
+        // 9 mod 16) rendered on the GM percussion channel whatever its
+        // instrument. The pool keeps every melodic instrument off index 9,
+        // no matter how many concurrent tracks there are.
+        let mut mil = String::from("SYNC 0 1 2 3 4 5 6 7 8 9 10 11 12\n");
+        for track in 1..=12u8 {
+            mil.push_str(&format!(
+                "PUSH Track {track}\nPUSH Instrument {track}\nPLAY 0\nPOP Instrument\nPOP Track\n"
+            ));
+        }
+        mil.push_str("SYNC 0 1 2 3 4 5 6 7 8 9 10 11 12\n");
+        let midi = compile(&parse(&mil).unwrap());
+        let mut indices: Vec<u8> = Vec::new();
+        for track in &midi.tracks {
+            for event in track {
+                if let Event::Message {
+                    message: MidiMessage::NoteOn(channel, _, _),
+                    ..
+                } = event
+                {
+                    indices.push(channel.index());
+                }
+            }
+        }
+        // 12 concurrent distinct instruments: 12 distinct melodic
+        // channels, none of them the drum channel.
+        assert_eq!(indices.len(), 12);
+        assert!(!indices.contains(&9), "a melodic note landed on Ch10");
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), 12, "each track got its own channel");
+    }
+
+    #[test]
+    fn the_same_instrument_keeps_its_channel_across_repeats() {
+        // The song2 shape (plans/channel-fix-plan.md): a three-instrument block
+        // repeated four times, the repeats running on the same tracks
+        // (mul_mil's per-host freelist). Each instrument keeps the channel
+        // it first bound: Cello (instrument 42) is on one channel in all
+        // four repeats with a single bank/program emission — and never
+        // the drum channel, whatever the track numbers.
+        let mut mil = String::from("SYNC 0 1 2 3\n");
+        for _ in 0..4 {
+            for (track, instrument) in [(1, 40u8), (2, 41), (3, 42)] {
+                mil.push_str(&format!(
+                    "PUSH Track {track}\nPUSH Instrument {instrument}\nPLAY 0 0\nPOP Instrument\nPOP Track\n"
+                ));
+            }
+            mil.push_str("SYNC 0 1 2 3\n");
+        }
+        let midi = compile(&parse(&mil).unwrap());
+        // Cello's track (3): every note on Ch3 ...
+        let cello: Vec<u8> = midi.tracks[3]
+            .iter()
+            .filter_map(|event| match event {
+                Event::Message {
+                    message: MidiMessage::NoteOn(channel, _, _),
+                    ..
+                } => Some(channel.index()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cello.len(), 8, "4 repeats x 2 notes");
+        assert!(cello.iter().all(|&index| index == 2), "one channel");
+        // ... one binding emission for the whole song ...
+        let bindings = midi
+            .tracks
+            .iter()
+            .flatten()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::Message {
+                        message: MidiMessage::ProgramChange(Channel::Ch3, _),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(bindings, 1);
+        // ... and no melodic note on the drum channel anywhere.
+        for track in &midi.tracks {
+            for event in track {
+                if let Event::Message {
+                    message:
+                        MidiMessage::NoteOn(channel, _, _) | MidiMessage::NoteOff(channel, _, _),
+                    ..
+                } = event
+                {
+                    assert_ne!(channel.index(), 9, "a melodic note landed on Ch10");
+                }
+            }
+        }
     }
 
     #[test]

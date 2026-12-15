@@ -545,26 +545,25 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Tempo(tempo)], inner)))
         }
-        // `Instrument N a`: the program number is a raw word (not an
-        // expression), then exactly one wrapped expression. Compiles like any
-        // context: push Instrument N around `a`, pop after.
+        // `Instrument N a` / `Instrument B/N a`: the program number — or a
+        // `bank/program` pair (plans/channel-fix-plan.md: bank 128 is the GM
+        // percussion bank) — is a raw word (not an expression), then exactly
+        // one wrapped expression. Compiles like any context: push Instrument
+        // around `a`, pop after.
         Some(WordKind::Instrument) => {
             let input = skip_ws(input);
             let number_start = input;
             let (input, num) = word(input)?;
-            let instrument: u8 = match num.parse() {
-                Ok(n) => n,
-                Err(_) => {
-                    return Err(nom::Err::Failure(MulErr::new(
-                        number_start,
-                        "`Instrument` expects a program number",
-                    )));
-                }
+            let Some((bank, program)) = parse_instrument_number(num) else {
+                return Err(nom::Err::Failure(MulErr::new(
+                    number_start,
+                    "`Instrument` expects a program number or a `bank/program` pair",
+                )));
             };
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((
                 input,
-                context_expr(vec![Push::Instrument(instrument)], inner),
+                context_expr(vec![Push::Instrument { bank, program }], inner),
             ))
         }
         // `len 1/4 a` (roadmap.md): the duration block head — a fraction
@@ -703,8 +702,9 @@ enum WordKind {
     /// repeated N times (roadmap.md).
     Repeat(u16),
     Tempo,
-    /// `Instrument` — a General MIDI program number word follows
-    /// (`Instrument N a`): N is pushed to the Instrument stack around `a`.
+    /// `Instrument` — a program number or `bank/program` pair word follows
+    /// (`Instrument N a`, `Instrument B/N a`): the instrument is pushed to
+    /// the Instrument stack around `a`.
     Instrument,
     /// `len` — a duration fraction word follows (`len 1/4 a`, roadmap.md):
     /// the fraction is pushed to the Duration stack around `a`.
@@ -864,6 +864,31 @@ fn parse_duration_fraction(w: &str) -> Option<Duration> {
         u16::try_from(num).ok()?,
         u16::try_from(den).ok()?,
     ))
+}
+
+/// Parse an `Instrument` number word: a program number (bank 0), or a
+/// `bank/program` pair with exactly one `/` — the bank up to the SoundFont
+/// 14-bit maximum ([`crate::mil::MAX_BANK`], so the rendered bank-select
+/// CC0 always fits 7 bits), the program a MIDI program number (u8).
+fn parse_instrument_number(w: &str) -> Option<(u16, u8)> {
+    let mut parts = w.split('/');
+    let first = parts.next()?;
+    let program_text = match parts.next() {
+        None => {
+            // Program only: bank 0 (the plain `Instrument N` form).
+            let program: u8 = first.parse().ok()?;
+            return Some((0, program));
+        }
+        Some(program) => program,
+    };
+    if parts.next().is_some() {
+        return None; // More than one `/`.
+    }
+    let bank: u16 = first.parse().ok()?;
+    if bank > crate::mil::MAX_BANK {
+        return None;
+    }
+    Some((bank, program_text.parse().ok()?))
 }
 
 /// Parse a repetition count word: one or more ASCII digits followed by a
@@ -1397,13 +1422,40 @@ mod tests {
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Instrument(5)],
+                pushes: vec![Push::Instrument {
+                    bank: 0,
+                    program: 5,
+                }],
                 inner: Box::new(Expr::Sequence(vec![note(1, 0), note(2, 0)])),
             })]
         );
         // The keyword is case-sensitive, like `Scale`, `Chord`, and `inv`.
         assert!(parse("instrument 5 1").is_err());
         assert!(parse("INSTRUMENT 5 1").is_err());
+    }
+
+    #[test]
+    fn parses_instrument_bank_program_pairs() {
+        // `Instrument B/N a`: bank B, program N (plans/channel-fix-plan.md: the
+        // bank-128 form selects the GM/SF2 percussion bank).
+        let mul = parse("Instrument 128/0 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Context(Context {
+                pushes: vec![Push::Instrument {
+                    bank: 128,
+                    program: 0,
+                }],
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+        // The 14-bit bank maximum is inclusive; an explicit bank 0 matches
+        // the plain form.
+        assert!(parse("Instrument 16383/127 1").is_ok());
+        assert_eq!(
+            parse("Instrument 0/42 1").unwrap().exprs(),
+            parse("Instrument 42 1").unwrap().exprs()
+        );
     }
 
     #[test]
@@ -1416,6 +1468,14 @@ mod tests {
         assert!(parse("Instrument -1 1").is_err());
         assert!(parse("Instrument 256 1").is_err());
         assert!(parse("Instrument 255 1").is_ok());
+        // The pair form: exactly one `/`, bank up to the 14-bit maximum,
+        // program a u8.
+        assert!(parse("Instrument 1/2/3 1").is_err());
+        assert!(parse("Instrument 16384/0 1").is_err());
+        assert!(parse("Instrument 128/256 1").is_err());
+        assert!(parse("Instrument /5 1").is_err());
+        assert!(parse("Instrument 5/ 1").is_err());
+        assert!(parse("Instrument 128/ 1").is_err());
     }
 
     #[test]

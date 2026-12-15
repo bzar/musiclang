@@ -26,13 +26,27 @@
 //!   allocated ones, compile each expression under its own `PUSH Track`/
 //!   `POP Track`, and `SYNC` again (see SPEC.md).
 //!
-//! Track allocation is monotonic: allocated tracks are never freed. A freed
-//! track could still sit at a position ahead of the current one (e.g. from a
-//! nested block), and the leading `SYNC` would drag the current track
-//! forward. Fresh tracks start at position 0, so the `SYNC`s bracket the
-//! block cleanly.
+//! Track allocation is a per-host freelist (plans/channel-fix-plan.md): each block
+//! frees its tracks into its host's list after its trailing `SYNC`, and a
+//! later block with the same host reuses the lowest free one — so track
+//! numbers track the maximum concurrency, not the total width (the song2
+//! shape `4x [ a b c ]` runs on tracks 1–3 in every repeat).
+//!
+//! Freeing at block boundaries is safe per host: the trailing `SYNC` aligns
+//! the host with all of the block's tracks, so a freed track sits at
+//! exactly its host's position at free time, and the host only advances
+//! afterwards. A reused track is therefore never ahead of the host's
+//! current position, and the block's leading `SYNC` is a no-op for the
+//! host. One shared freelist would break that (sibling inner blocks have
+//! hosts at different positions — a track freed by one could be reused by a
+//! sibling whose leading `SYNC` would drag it forward), so the lists are
+//! per host track.
+//!
+//! Explicit `Push::Track` contexts (an extension point — no MUL syntax
+//! yet) reserve their tracks while the context is active: they are never
+//! handed out by the freelist.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::mil::{Note, PlayEvent, Stack, Statement, Value};
 use crate::mul::{Context, Expr, Literal, Mul, NoteTok, Push};
@@ -49,20 +63,44 @@ struct State {
     /// Current track as implied by the emitted `PUSH`/`POP Track` statements
     /// (0 at the top level). Nested brackets `SYNC` against this.
     current_track: u8,
-    /// Tracks allocated to bracket expressions; never freed (see module
-    /// docs). Track 0 is the default track and is never allocated.
-    allocated: HashSet<u8>,
+    /// Tracks free for reuse, per host track (the plans/channel-fix-plan.md): the
+    /// tracks a finished block freed, keyed by the block's host. A later
+    /// block with the same host reuses the lowest free one. Track 0 is the
+    /// default track and is never allocated.
+    free: BTreeMap<u8, BTreeSet<u8>>,
+    /// The next fresh track number (1; track 0 is never allocated). Fresh
+    /// numbers only grow to the maximum concurrency (freed tracks are
+    /// reused first), so the u8 range is not exhausted by repeats.
+    next_fresh: u8,
+    /// Tracks explicitly reserved by an active `Push::Track` context (an
+    /// extension point — no MUL syntax yet): never handed out by the
+    /// freelist while reserved.
+    reserved: HashSet<u8>,
 }
 
 impl State {
-    /// Allocate the lowest free track >= 1.
-    fn alloc_track(&mut self) -> u8 {
-        for track in 1..=u8::MAX {
-            if self.allocated.insert(track) {
-                return track;
-            }
+    /// Allocate a track for a block hosted on `host`: the lowest free one
+    /// for that host (skipping reserved tracks), else the next fresh track.
+    fn alloc_track(&mut self, host: u8) -> u8 {
+        if let Some(free) = self.free.get_mut(&host)
+            && let Some(&track) = free.iter().find(|&&t| !self.reserved.contains(&t))
+        {
+            free.remove(&track);
+            return track;
         }
-        unreachable!("more than 255 concurrent tracks")
+        let track = self
+            .next_fresh
+            .checked_add(1)
+            .expect("more than 255 concurrent tracks");
+        self.next_fresh = track;
+        track
+    }
+
+    /// Free a block's tracks into its host's list (after the block's
+    /// trailing `SYNC` aligned them with the host; see the module docs).
+    fn free_tracks(&mut self, host: u8, tracks: impl IntoIterator<Item = u8>) {
+        let free = self.free.entry(host).or_default();
+        free.extend(tracks);
     }
 }
 
@@ -159,19 +197,26 @@ fn mil_degree(degree: i16) -> i16 {
 fn compile_context(ctx: &Context, state: &mut State) -> Vec<Statement> {
     let mut out = Vec::new();
     let track_before = state.current_track;
+    // Explicit track pushes reserve their tracks while the context is
+    // active: the freelist must never hand out (or free) a reserved track.
+    let mut reserved: Vec<u8> = Vec::new();
     for push in &ctx.pushes {
         out.push(push_statement(push));
         if let Push::Track(track) = push {
             state.current_track = *track;
-            state.allocated.insert(*track);
+            reserved.push(*track);
+            state.reserved.insert(*track);
         }
     }
     out.extend(compile_expr(&ctx.inner, state));
     for push in ctx.pushes.iter().rev() {
         out.push(Statement::Pop(stack_of(push)));
     }
-    if ctx.pushes.iter().any(|p| matches!(p, Push::Track(_))) {
+    if !reserved.is_empty() {
         state.current_track = track_before;
+        for track in reserved {
+            state.reserved.remove(&track);
+        }
     }
     out
 }
@@ -185,7 +230,7 @@ fn stack_of(push: &Push) -> Stack {
         Push::Tempo(_) => Stack::Tempo,
         Push::Duration(_) => Stack::Duration,
         Push::Inversion(_) => Stack::Inversion,
-        Push::Instrument(_) => Stack::Instrument,
+        Push::Instrument { .. } => Stack::Instrument,
         Push::Track(_) => Stack::Track,
     }
 }
@@ -198,30 +243,38 @@ fn push_statement(push: &Push) -> Statement {
         Push::Tempo(tempo) => Value::Tempo(*tempo),
         Push::Duration(duration) => Value::Duration(duration.to_256ths()),
         Push::Inversion(inversion) => Value::Inversion(*inversion),
-        Push::Instrument(instrument) => Value::Instrument(*instrument),
+        Push::Instrument { bank, program } => Value::Instrument {
+            bank: *bank,
+            program: *program,
+        },
         Push::Track(track) => Value::Track(*track),
     };
     Statement::Push(stack_of(push), value)
 }
 
-/// Compile a `[ ... ]` block: `SYNC` the current track with freshly
-/// allocated tracks, compile each expression under its own `PUSH Track`/
-/// `POP Track`, then `SYNC` again (see SPEC.md).
+/// Compile a `[ ... ]` block: `SYNC` the current track with tracks
+/// allocated for the block, compile each expression under its own `PUSH
+/// Track`/`POP Track`, then `SYNC` again and free the block's tracks into
+/// the host's list (see SPEC.md and the module docs).
 fn compile_concurrent(exprs: &[Expr], state: &mut State) -> Vec<Statement> {
     let current = state.current_track;
-    let tracks: Vec<u8> = exprs.iter().map(|_| state.alloc_track()).collect();
+    let tracks: Vec<u8> = exprs.iter().map(|_| state.alloc_track(current)).collect();
     let mut sync_targets = vec![current];
     sync_targets.extend_from_slice(&tracks);
 
     let mut out = vec![Statement::Sync(sync_targets.clone())];
-    for (track, expr) in tracks.into_iter().zip(exprs) {
-        out.push(Statement::Push(Stack::Track, Value::Track(track)));
-        state.current_track = track;
+    for (track, expr) in tracks.iter().zip(exprs) {
+        out.push(Statement::Push(Stack::Track, Value::Track(*track)));
+        state.current_track = *track;
         out.extend(compile_expr(expr, state));
         out.push(Statement::Pop(Stack::Track));
         state.current_track = current;
     }
     out.push(Statement::Sync(sync_targets));
+    // The trailing SYNC aligned every track of the block with the host, so
+    // the block's tracks can be freed for later blocks with the same host
+    // (the plans/channel-fix-plan.md).
+    state.free_tracks(current, tracks.iter().copied());
     out
 }
 
@@ -895,9 +948,11 @@ SYNC 0 1 2
     }
 
     #[test]
-    fn sequential_brackets_do_not_reuse_tracks() {
-        // Reusing a track could drag the current position forward via the
-        // leading SYNC, so each bracket allocates fresh tracks.
+    fn sequential_brackets_reuse_their_host_tracks() {
+        // Per-host freelist (plans/channel-fix-plan.md): the second block has the
+        // same host (track 0), so it reuses the first block's track 1 —
+        // the trailing SYNC aligned both tracks, so the leading SYNC is a
+        // no-op and the reuse is safe.
         let text = compile_to_text("[ 1 ] [ 2 ]");
         assert_eq!(
             text,
@@ -907,13 +962,72 @@ PUSH Track 1
 PLAY 0
 POP Track
 SYNC 0 1
-SYNC 0 2
+SYNC 0 1
+PUSH Track 1
+PLAY 1
+POP Track
+SYNC 0 1
+"
+        );
+    }
+
+    #[test]
+    fn repeated_blocks_reuse_the_same_tracks() {
+        // The song2 shape (`4x [ a b c ]`, plans/channel-fix-plan.md): only tracks
+        // 1, 2, 3 across all four repeats — track numbers track the
+        // maximum concurrency, not repeats x width.
+        let text = compile_to_text("4x [ 1 2 3 ]");
+        assert_eq!(
+            text,
+            "\
+SYNC 0 1 2 3
+PUSH Track 1
+PLAY 0
+POP Track
 PUSH Track 2
 PLAY 1
 POP Track
-SYNC 0 2
+PUSH Track 3
+PLAY 2
+POP Track
+SYNC 0 1 2 3
+SYNC 0 1 2 3
+PUSH Track 1
+PLAY 0
+POP Track
+PUSH Track 2
+PLAY 1
+POP Track
+PUSH Track 3
+PLAY 2
+POP Track
+SYNC 0 1 2 3
+SYNC 0 1 2 3
+PUSH Track 1
+PLAY 0
+POP Track
+PUSH Track 2
+PLAY 1
+POP Track
+PUSH Track 3
+PLAY 2
+POP Track
+SYNC 0 1 2 3
+SYNC 0 1 2 3
+PUSH Track 1
+PLAY 0
+POP Track
+PUSH Track 2
+PLAY 1
+POP Track
+PUSH Track 3
+PLAY 2
+POP Track
+SYNC 0 1 2 3
 "
         );
+        // No track beyond 3 is ever allocated.
+        assert!(!text.contains("Track 4"));
     }
 
     #[test]

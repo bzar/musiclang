@@ -6,6 +6,11 @@
 pub mod emit;
 pub mod parser;
 
+/// The SoundFont 14-bit bank maximum: banks above it cannot be rendered as a
+/// 7-bit bank-select CC0 (`bank >> 7` would overflow a `U7`). Both MUL and
+/// MIL instrument numbers reject larger banks.
+pub const MAX_BANK: u16 = 16383;
+
 /// The nine MIL value stacks. Each has a default bottom value that is never
 /// popped (see SPEC.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,7 +65,10 @@ impl Stack {
             Stack::Octave => Value::Octave(4),
             Stack::Duration => Value::Duration(64),
             Stack::Tempo => Value::Tempo(100),
-            Stack::Instrument => Value::Instrument(0),
+            Stack::Instrument => Value::Instrument {
+                bank: 0,
+                program: 0,
+            },
             Stack::Track => Value::Track(0),
         }
     }
@@ -202,8 +210,15 @@ pub enum Value {
     Duration(u16),
     /// Tempo in BPM.
     Tempo(u16),
-    /// General MIDI program number.
-    Instrument(u8),
+    /// An instrument: a SoundFont bank number and a General MIDI program
+    /// number. The default `(0, 0)` is the GM piano; bank 128 is the GM/SF2
+    /// percussion bank, which the MIDI renderer routes to the drum channel.
+    Instrument {
+        /// SoundFont bank number (0–16383, the 14-bit maximum).
+        bank: u16,
+        /// General MIDI program number (the renderer clamps to 0–127).
+        program: u8,
+    },
     /// Track number played next (decimal in MIL text).
     Track(u8),
 }
@@ -259,9 +274,9 @@ impl Value {
         }
     }
 
-    pub fn as_instrument(&self) -> Option<u8> {
+    pub fn as_instrument(&self) -> Option<(u16, u8)> {
         match self {
-            Value::Instrument(instrument) => Some(*instrument),
+            Value::Instrument { bank, program } => Some((*bank, *program)),
             _ => None,
         }
     }
@@ -413,7 +428,13 @@ mod tests {
         assert_eq!(Stack::Octave.default_value(), Value::Octave(4));
         assert_eq!(Stack::Duration.default_value(), Value::Duration(64));
         assert_eq!(Stack::Tempo.default_value(), Value::Tempo(100));
-        assert_eq!(Stack::Instrument.default_value(), Value::Instrument(0));
+        assert_eq!(
+            Stack::Instrument.default_value(),
+            Value::Instrument {
+                bank: 0,
+                program: 0
+            }
+        );
         assert_eq!(Stack::Track.default_value(), Value::Track(0));
     }
 

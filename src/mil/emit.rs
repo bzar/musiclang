@@ -97,7 +97,10 @@ fn value_text(value: &Value) -> String {
         Value::Octave(octave) => octave.to_string(),
         Value::Duration(duration) => duration.to_string(),
         Value::Tempo(tempo) => tempo.to_string(),
-        Value::Instrument(instrument) => instrument.to_string(),
+        // Bank 0 prints the program alone (byte-identical to program-only
+        // MIL); a non-zero bank prints the `B/N` pair.
+        Value::Instrument { bank: 0, program } => program.to_string(),
+        Value::Instrument { bank, program } => format!("{bank}/{program}"),
         Value::Track(track) => track.to_string(),
     }
 }

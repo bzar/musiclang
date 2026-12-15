@@ -89,7 +89,7 @@ POP Scale
 POP Tonic
 ```
 
-Brackets can be used to express a concurrent set of expressions. Each expression is assigned an unused Track which are SYNCed with the current Track. Then the expressions are evaluated each for their own Track. Finally the used Tracks are SYNCed with the original Track.
+Brackets can be used to express a concurrent set of expressions. Each expression is assigned an unused Track which are SYNCed with the current Track. Then the expressions are evaluated each for their own Track. Finally the used Tracks are SYNCed with the original Track. The block's Tracks are then free for reuse: a later block with the same host Track reuses the lowest free one, so Track numbers track the maximum concurrency, not the total number of blocks.
 
 ```MUL
 [
@@ -259,7 +259,7 @@ POP Tonic
 
 ### Instruments
 
-The primitive `Instrument N <expr>` pushes a General MIDI program number onto the Instrument stack around the wrapped expression: the notes inside sound with program N. N is an unsigned decimal program number — MIDI programs run 0–127, and larger values clamp to the GM range when the MIL is rendered. Like `tempo`, it takes a number and then exactly one expression:
+The primitive `Instrument N <expr>` pushes a General MIDI instrument onto the Instrument stack around the wrapped expression: the notes inside sound with that instrument. `N` is an unsigned decimal program number — MIDI programs run 0–127, and larger values clamp to the GM range when the MIL is rendered. The `bank/program` form `Instrument B/N <expr>` selects a SoundFont bank as well: B is an unsigned decimal bank number up to 16383 (the SoundFont 14-bit maximum; larger values are a parse error), and the plain `Instrument N` form is bank 0. Bank 128 is the GM/SF2 percussion bank: the MIL renderer routes a bank-128 instrument to the drum channel (GM channel 10) via its channel pool, where no melodic instrument ever lands:
 
 ```MUL
 Instrument 5 { 1 3 5 }
@@ -271,7 +271,7 @@ PLAY 0 2 4
 POP Instrument
 ```
 
-The keyword is case-sensitive, like `Scale`, `Chord` and `inv`. `mlc --from-soundfont` generates one `let` definition per soundfont preset over this primitive (`let MellowGrandPiano a = Instrument 0 a`), so a song can name the soundfont's instruments instead of raw program numbers.
+The keyword is case-sensitive, like `Scale`, `Chord` and `inv`. `mlc --from-soundfont` generates one `let` definition per soundfont preset over this primitive — `let MellowGrandPiano a = Instrument 0 a`, or `let Drumset a = Instrument 128/0 a` for a preset in a non-zero bank — so a song can name the soundfont's instruments instead of raw program numbers.
 
 ### `let` definitions
 

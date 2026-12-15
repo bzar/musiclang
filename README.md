@@ -37,9 +37,10 @@ Options:
 - `mlc --from-mil song.mil` — MIL → MIDI.
 - `mlc song.mul` — MUL → MIDI directly.
 - `mlc --from-soundfont font.sf2` — SoundFont → MUL: one
-  `let <Name> a = Instrument <n> a` per preset (names PascalCased), for use
-  as `Name <expr>` in songs. Exclusive with the other format switches;
-  takes exactly one soundfont (or stdin).
+  `let <Name> a = Instrument <n> a` per preset (`Instrument <b>/<n> a` for a
+  non-zero bank; names PascalCased), for use as `Name <expr>` in songs.
+  Exclusive with the other format switches; takes exactly one soundfont (or
+  stdin).
 - `--from-mil` and `--to-mil` cannot be combined.
 - Several input files are processed in order as one program: MUL files
   share a single `let` scope, so later files see earlier files'
@@ -85,8 +86,9 @@ usage error.
   the general `Scale <spec> <expr>` primitive (a `_`-joined list of
   root-relative semitone offsets, chord-like notation), scale names
   (`major`, `dorian`, ...), pitch names (`F5` → Tonic + Octave), `tempo 60`,
-  `Instrument <n>` (a General MIDI program number — the primitive
-  `--from-soundfont` extracts soundfont presets into), and durations
+  `Instrument <n>` / `Instrument <b>/<n>` (a General MIDI bank and program
+  number — the primitive `--from-soundfont` extracts soundfont presets
+  into; bank 128 is the GM percussion bank), and durations
   (`len 1/4` ... fractions of a whole note). Notes and chords can also
   carry their own duration as a `/`-suffix shorthand (`1/4`, `1_3_5/2`,
   `3/8.`), which overrides the Duration stack for that event.
@@ -129,8 +131,11 @@ player (e.g. `timidity`, `fluidsynth`, or a DAW):
 mlc examples/twinkle.mul -o twinkle.mid
 ```
 
-`duet.mid` has one SMF track per concurrent expression (format 1, channel =
-track index mod 16); notes are fixed-velocity (100) and the tempo comes from
+`duet.mid` has one SMF track per concurrent expression (format 1); MIDI
+channels are bound to instruments by the renderer's channel pool — channel
+10 (index 9) is reserved for percussion (a bank-128 instrument), and every
+melodic instrument gets a pool channel, so no melodic note ever lands on
+the drum channel. Notes are fixed-velocity (100) and the tempo comes from
 the Tempo stack (default 100 BPM).
 
 To extract a soundfont's instruments as MUL `let` definitions and use them

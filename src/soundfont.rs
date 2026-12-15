@@ -7,11 +7,13 @@
 //! let MellowGrandPiano a = Instrument 0 a
 //! ```
 //!
-//! Presets are the sf2 records a MIDI program change selects (bank plus
-//! program number), so each preset becomes a `let` over the MUL `Instrument`
-//! primitive with its program number. MUL has no bank concept, so the bank
-//! byte is dropped; presets whose program number is outside the MIDI range
-//! (above 127) cannot be selected by `Instrument` and are skipped.
+//! Presets are the sf2 records a MIDI bank select plus program change
+//! selects, so each preset becomes a `let` over the MUL `Instrument`
+//! primitive with its bank and program number: `Instrument B/N a` for a
+//! non-zero bank (the GM/SF2 percussion bank 128 most notably), `Instrument
+//! N a` — bank 0, the plain form — otherwise. Presets whose program number
+//! is outside the MIDI range (above 127) cannot be selected by `Instrument`
+//! and are skipped.
 //!
 //! Names are processed to PascalCase: the name is split at characters that
 //! are not ASCII alphanumerics (sf2 names are free text — spaces,
@@ -30,9 +32,10 @@ use ::soundfont::SoundFont2;
 
 /// Extract the instrument `let` definitions from an sf2 soundfont's bytes.
 ///
-/// One `let <Name> a = Instrument <n> a` line per preset, in the soundfont's
-/// preset order. The result is MUL text: pure `let` definitions that emit
-/// nothing on their own, ready to be used as `Name <expr>` in songs.
+/// One `let <Name> a = Instrument <n> a` line per preset (a non-zero bank
+/// prints the `B/N` pair), in the soundfont's preset order. The result is
+/// MUL text: pure `let` definitions that emit nothing on their own, ready to
+/// be used as `Name <expr>` in songs.
 pub fn extract(bytes: &[u8]) -> Result<String, String> {
     let sf2 = load(bytes)?;
     let mut out = String::new();
@@ -43,8 +46,16 @@ pub fn extract(bytes: &[u8]) -> Result<String, String> {
             continue;
         }
         let number = preset.header.preset as u8;
+        let bank = preset.header.bank;
+        // Bank 0 prints the program alone (the plain `Instrument N` form);
+        // a non-zero bank prints the `B/N` pair.
+        let instrument = if bank == 0 {
+            format!("Instrument {number}")
+        } else {
+            format!("Instrument {bank}/{number}")
+        };
         out.push_str(&format!(
-            "let {} a = Instrument {number} a\n",
+            "let {} a = {instrument} a\n",
             instrument_name(&preset.header.name)
         ));
     }

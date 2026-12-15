@@ -9,6 +9,7 @@
 //!             | "ARP" ws degree
 //! value      := Scale: tone ("_" tone)* | Chord: tone ("_" tone)*
 //!             | Tonic: hexnumber | Inversion: ["-"] decimal
+//!             | Instrument: decimal ["/" decimal]
 //!             | other stacks: decimal
 //! play_event := pause | note ("_" note)* [duration]
 //! pause      := "-" not followed by a digit
@@ -21,7 +22,9 @@
 //! Tonic values are hexadecimal in MIL text (see SPEC.md); the other stacks
 //! take decimal values, except Scale and Chord, which take `_`-joined lists
 //! of root-relative semitone offsets (signed decimals: `0` is the root,
-//! `0_4_7` a major triad, `0_2_4_5_7_9_11` the major scale). Note degrees
+//! `0_4_7` a major triad, `0_2_4_5_7_9_11` the major scale). The Instrument
+//! stack takes a program number or a `bank/program` pair (`128/0`, the GM
+//! drum kit); the plain form is bank 0. Note degrees
 //! are signed scale indices: `0` is the tonic, and negative indices pick
 //! notes from the preceding octaves (`-1` is the note before the tonic).
 //! Scale offsets may span more than one octave (roadmap.md). `ARP <degree>`
@@ -45,7 +48,7 @@ use nom::{
     sequence::{preceded, terminated},
 };
 
-use super::{Mil, Note, NoteDuration, PlayEvent, Scale, Stack, Statement, Value};
+use super::{MAX_BANK, Mil, Note, NoteDuration, PlayEvent, Scale, Stack, Statement, Value};
 
 /// Parse MIL text into a [`Mil`] program.
 pub fn parse(text: &str) -> Result<Mil, String> {
@@ -179,9 +182,7 @@ fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
             .map(Value::Duration)
             .parse(input),
         Stack::Tempo => map_res(decimal, dec::<u16>).map(Value::Tempo).parse(input),
-        Stack::Instrument => map_res(decimal, dec::<u8>)
-            .map(Value::Instrument)
-            .parse(input),
+        Stack::Instrument => instrument_value.parse(input),
         Stack::Track => map_res(decimal, dec::<u8>).map(Value::Track).parse(input),
     }
 }
@@ -261,6 +262,50 @@ fn signed_i16(negative: bool) -> impl Fn(&str) -> Result<i16, String> {
             .map_err(|e: std::num::ParseIntError| e.to_string())?;
         let signed = if negative { -magnitude } else { magnitude };
         i16::try_from(signed).map_err(|e: std::num::TryFromIntError| e.to_string())
+    }
+}
+
+/// An Instrument value: a program number (`5`, bank 0 — old MIL files parse
+/// unchanged), or a `bank/program` pair with exactly one `/`. The bank is
+/// the SoundFont 14-bit number (0–16383, [`MAX_BANK`]), so the rendered
+/// bank-select CC0 (`bank >> 7`) always fits 7 bits.
+fn instrument_value(input: &str) -> IResult<&str, Value> {
+    map_res(instrument_number, parse_instrument_number).parse(input)
+}
+
+/// The raw instrument number word: decimal digits with an optional single
+/// `/` (`5` or `128/0`).
+fn instrument_number(input: &str) -> IResult<&str, &str> {
+    take_while1(|c: char| c.is_ascii_digit() || c == '/').parse(input)
+}
+
+/// Split and range-check an instrument number word: `N` is program N in bank
+/// 0; `B/N` is bank B (up to the SoundFont 14-bit maximum) and program N (a
+/// MIDI program number, u8).
+fn parse_instrument_number(text: &str) -> Result<Value, String> {
+    let mut parts = text.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    if parts.next().is_some() {
+        return Err("more than one `/` in an instrument number".to_string());
+    }
+    match second {
+        None => Ok(Value::Instrument {
+            bank: 0,
+            program: dec::<u8>(first)?,
+        }),
+        Some(program) => {
+            let bank = dec::<u16>(first)?;
+            if bank > MAX_BANK {
+                return Err(format!(
+                    "instrument bank {bank} is above the 14-bit maximum {MAX_BANK}"
+                ));
+            }
+            Ok(Value::Instrument {
+                bank,
+                program: dec::<u8>(program)?,
+            })
+        }
     }
 }
 
@@ -684,6 +729,56 @@ SYNC 0 1 2 3
         assert!(parse("PUSH Inversion -32768\n").is_ok());
         // A bare `-` is no inversion count.
         assert!(parse("PUSH Inversion -\n").is_err());
+    }
+
+    #[test]
+    fn parses_instrument_values() {
+        // A program number alone is bank 0 — old MIL files parse unchanged.
+        let mil = parse("PUSH Instrument 42\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Push(
+                Stack::Instrument,
+                Value::Instrument {
+                    bank: 0,
+                    program: 42
+                }
+            )]
+        );
+        // The `bank/program` pair (plans/channel-fix-plan.md): bank 128 is the GM/SF2
+        // percussion bank.
+        let mil = parse("PUSH Instrument 128/0\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Push(
+                Stack::Instrument,
+                Value::Instrument {
+                    bank: 128,
+                    program: 0
+                }
+            )]
+        );
+        // Both forms round-trip through the emitter.
+        let text = "PUSH Instrument 5\nPUSH Instrument 128/0\nPOP Instrument\n";
+        let mil = parse(text).unwrap();
+        let emitted = crate::mil::emit::emit(&mil);
+        assert_eq!(emitted, text, "emit(parse(text)) != text");
+        assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
+    }
+
+    #[test]
+    fn rejects_malformed_instrument_values() {
+        // The program must fit a u8, the bank the SoundFont 14-bit maximum,
+        // and at most one `/` is allowed.
+        assert!(parse("PUSH Instrument\n").is_err());
+        assert!(parse("PUSH Instrument abc\n").is_err());
+        assert!(parse("PUSH Instrument 256\n").is_err());
+        assert!(parse("PUSH Instrument 16383/127\n").is_ok());
+        assert!(parse("PUSH Instrument 16384/0\n").is_err());
+        assert!(parse("PUSH Instrument 1/256\n").is_err());
+        assert!(parse("PUSH Instrument 1/2/3\n").is_err());
+        assert!(parse("PUSH Instrument /5\n").is_err());
+        assert!(parse("PUSH Instrument 5/\n").is_err());
     }
 
     #[test]

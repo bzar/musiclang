@@ -420,9 +420,9 @@ fn soundfont_extraction_emits_preset_lets() {
     // ... and a digit-initial name gets the `Preset` prefix (MUL names
     // start with a letter or `_`).
     assert!(out.contains("let Preset5thSawtoothLead a = Instrument 86 a\n"));
-    // The fixture's last preset is the bank-128 drum set (its bank byte is
-    // dropped: MUL has no banks).
-    assert!(out.ends_with("let Drumset a = Instrument 0 a\n"));
+    // The fixture's last preset is the bank-128 drum set: a non-zero bank
+    // prints the `B/N` pair.
+    assert!(out.ends_with("let Drumset a = Instrument 128/0 a\n"));
     // 129 presets: the EOP terminator is not one.
     assert_eq!(out.lines().count(), 129);
 }
@@ -513,6 +513,46 @@ fn soundfont_switches_are_exclusive() {
         "stderr: {}",
         run.stderr
     );
+}
+
+// -- Instrument banks (plans/channel-fix-plan.md) ----------------------------------------
+
+#[test]
+fn instrument_banks_compile_end_to_end() {
+    // The `bank/program` form (plans/channel-fix-plan.md): `Instrument 128/0 1`
+    // pushes the GM drum kit.
+    let mil = run(&["--to-mil"], b"Instrument 128/0 1\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Instrument 128/0
+PLAY 0
+POP Instrument
+"
+    );
+    // Bank 0 prints the program alone.
+    let mil = run(&["--to-mil"], b"Instrument 5 1\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Instrument 5
+PLAY 0
+POP Instrument
+"
+    );
+    // And the MIDI path survives the bank form.
+    let midi = run(&["-o", "-"], b"Instrument 128/0 1\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    // Old MIL (program only) parses unchanged.
+    let midi = run(
+        &["--from-mil"],
+        b"PUSH Instrument 42\nPLAY 0\nPOP Instrument\n",
+    );
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
 }
 
 // -- stdin / stdout paths ----------------------------------------------------

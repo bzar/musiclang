@@ -164,8 +164,15 @@ pub enum Push {
     /// moves the chord's lowest tone N octaves up (highest tone down for
     /// negative N) around the wrapped expression.
     Inversion(i16),
-    /// A General MIDI program number.
-    Instrument(u8),
+    /// An instrument: a bank and a General MIDI program number (`Instrument
+    /// N` pushes bank 0; the `B/N` form pushes bank B). Bank 128 is the GM/SF2
+    /// percussion bank, which the MIDI renderer routes to the drum channel.
+    Instrument {
+        /// SoundFont bank number (0–16383, the 14-bit maximum).
+        bank: u16,
+        /// General MIDI program number (0–255; the renderer clamps to 0–127).
+        program: u8,
+    },
     /// An explicit track number.
     Track(u8),
 }
