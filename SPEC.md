@@ -328,6 +328,14 @@ compiles to the same MIL as the hand-written `Chord 0_3_7_10 { 1 4 5 1 }`.
 - Heads need their argument, so `let q = dorian` is a parse error; write `let q a = dorian a` instead.
 - There are no higher-order functions: `let g = f` fails for a function `f` (it wants an argument). Alias with eta-expansion: `let g a = f a`.
 - Substitution respects expression boundaries: a run of plain notes folds into a single `PLAY`, but a reference whose body is a compound expression (like `let c = { 1 3 5 }` used in `{ 1 c 3 }`) compiles as its own `PLAY`.
+- A parameter may also be a *value* — a raw word for a built-in head's non-expression slot (`arp` degree, `inv` count, `vel` velocity, `tempo` BPM) instead of an expression:
+
+  ```MUL
+  let f c1 c2 a = { arp c1 a arp c2 a }
+  f 1 -1 { 1 3 5 }
+  ```
+
+  compiles to the same MIL as the hand-written `{ arp 1 { 1 3 5 } arp -1 { 1 3 5 } }`. The kind of a parameter (expression or value) is inferred from its use in the body: a value argument is one raw word, validated against the head slot(s) the parameter feeds with the head's own error message; a word naming a parameter of the binding being defined forwards into it (`let g c a = f c a`), resolved when that binding is applied. A parameter used as both a value and an expression is an error. Value parameters cover the integer slots only for now (`Scale`/`Chord` specs, `Instrument`, and `len` fractions are not yet parameterizable), and like all parameters they are leaves, not heads.
 
 Prelude names are reserved: a user file redefining one is an error.
 

@@ -17,6 +17,20 @@
 //! its body parses (define-before-use, no recursion), and duplicate names are
 //! rejected. The final [`Mul`] AST never contains [`Expr::Ref`] nodes.
 //!
+//! # Value parameters (plans/value-params-plan.md)
+//!
+//! A parameter may also accept a *value*: a raw word for a built-in head's
+//! non-expression slot (`arp` degree, `inv` count, `vel` velocity, `tempo`
+//! BPM) instead of an expression — `let f c1 c2 a = { arp c1 a arp c2 a }`.
+//! The kind is inferred from the body's use: a raw-slot occurrence stores a
+//! transient [`Slot::Ref`] placeholder, and the argument kinds are collected
+//! when the body parses (a parameter used as both a value and an expression
+//! is an error). At the call site a value argument is one raw word,
+//! validated against the head slots the parameter feeds; a word naming a
+//! parameter of the binding being defined forwards into it (resolved when
+//! that binding is applied). Stored bodies never keep placeholders after
+//! substitution — like [`Expr::Ref`], they are parse-time sugar only.
+//!
 //! # Repetition (`Nx a`)
 //!
 //! A word of digits followed by `x` (`3x`, `12x`) is a repetition head
@@ -70,7 +84,8 @@ use nom::{
 use crate::mil::{NoteDuration, Scale};
 
 use super::{
-    Arp, Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, Transpose, letter_semitones,
+    Arp, Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, Slot, Transpose,
+    letter_semitones,
 };
 
 /// Result of a MUL parse function: the remaining input and the parsed value,
@@ -223,12 +238,88 @@ fn format_error(text: &str, e: MulErr<'_>) -> String {
 struct Binding {
     /// The defined name.
     name: String,
-    /// Parameter names in definition order (empty for a constant).
-    params: Vec<String>,
-    /// The parsed body. A constant's body contains no [`Expr::Ref`]s; a
-    /// function's body contains only `Expr::Ref`s to its own parameters
-    /// (invariants in functions-plan.md 1.2).
+    /// Parameters in definition order, with their argument kinds (empty for
+    /// a constant).
+    params: Vec<ParamDef>,
+    /// The parsed body. A constant's body contains no [`Expr::Ref`]s and no
+    /// [`Slot::Ref`]s; a function's body contains only references to its own
+    /// parameters — `Expr::Ref`s (invariant in functions-plan.md 1.2) and
+    /// [`Slot::Ref`]s in value slots (invariant in value-params-plan.md).
     body: Expr,
+}
+
+/// A `let` parameter: its name and the kind of argument it accepts, inferred
+/// from the body's use (plans/value-params-plan.md decision 1).
+struct ParamDef {
+    /// The parameter name.
+    name: String,
+    /// The argument kind.
+    kind: ParamKind,
+}
+
+/// The kind of argument a `let` parameter accepts.
+enum ParamKind {
+    /// An expression argument (the default): substituted as an expression.
+    Expr,
+    /// A value argument: a raw word, validated against the head slots the
+    /// parameter feeds (deduplicated, in first-seen order).
+    Value(Vec<SlotKind>),
+}
+
+/// A built-in head's raw-word slot that accepts a value parameter (the
+/// phase-1 integer slots of plans/value-params-plan.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotKind {
+    /// The degree word of `arp`.
+    ArpDegree,
+    /// The count word of `inv`.
+    Inversion,
+    /// The velocity word of `vel`.
+    Velocity,
+    /// The BPM word of `tempo`.
+    Tempo,
+}
+
+impl SlotKind {
+    /// Validate a call-site value token for this slot, with the head's own
+    /// parse-time error message (plans/value-params-plan.md decision 4).
+    fn validate(self, token: &str) -> Result<(), String> {
+        match self {
+            SlotKind::ArpDegree => match parse_signed_i16_word(token) {
+                Some(0) => Err(ZERO_NOTE.to_string()),
+                Some(_) => Ok(()),
+                None => Err(format!("`arp` expects a degree (got `{token}`)")),
+            },
+            SlotKind::Inversion => parse_inversion_count(token)
+                .map(|_| ())
+                .ok_or_else(|| format!("`inv` expects a whole number (got `{token}`)")),
+            SlotKind::Velocity => parse_velocity(token)
+                .map(|_| ())
+                .ok_or_else(|| format!("`vel` expects a velocity 0-127 (got `{token}`)")),
+            SlotKind::Tempo => {
+                if token.parse::<u16>().is_ok() {
+                    Ok(())
+                } else {
+                    Err("`tempo` expects a number".to_string())
+                }
+            }
+        }
+    }
+}
+
+/// A parsed argument at a call site (plans/value-params-plan.md decision 3).
+enum Arg<'a> {
+    /// An expression argument.
+    Expr(Expr),
+    /// A value argument: the raw token text, plus the parameter of the
+    /// binding being defined it forwards to (`Some`) — resolved when that
+    /// binding is applied — or `None` for a literal token.
+    Value {
+        /// The raw word text at the call site.
+        token: &'a str,
+        /// The forwarded parameter name, when the token names one.
+        forward: Option<String>,
+    },
 }
 
 /// Lexical scope of `let` definitions, threaded through every parse function.
@@ -252,12 +343,24 @@ impl Scope {
     }
 }
 
-/// Clone `body`, replacing each `Expr::Ref(p)` with the argument bound to
-/// parameter `p` (structural substitution — functions-plan.md decision 1).
-fn substitute(body: &Expr, params: &[String], args: &[Expr]) -> Expr {
+/// Clone `body`, replacing each `Expr::Ref(p)` with the expression argument
+/// bound to parameter `p` (structural substitution — functions-plan.md
+/// decision 1) and each [`Slot::Ref`](Slot) with the value argument bound to
+/// `p` (plans/value-params-plan.md decision 4): a literal token converts in
+/// the slot's context (validated at the call site, so conversion cannot
+/// fail), and a forwarded parameter defers as a `Slot::Ref` to the
+/// forwarding binding's parameter, resolved when that binding is applied.
+fn substitute<'a>(body: &Expr, params: &[ParamDef], args: &[Arg<'a>]) -> Expr {
     match body {
-        Expr::Ref(name) => match params.iter().position(|p| p == name) {
-            Some(i) => args[i].clone(),
+        Expr::Ref(name) => match params.iter().position(|p| p.name == *name) {
+            Some(i) => match &args[i] {
+                Arg::Expr(e) => e.clone(),
+                // A parameter used as an expression is an expression
+                // parameter: mixed use errors at definition time.
+                Arg::Value { .. } => {
+                    unreachable!("`{name}` is a value parameter, not an expression parameter")
+                }
+            },
             // Invariant (functions-plan.md 1.2): stored bodies only contain
             // `Ref`s to their own parameters.
             None => unreachable!("`{name}` is not a parameter of the applied binding"),
@@ -273,11 +376,18 @@ fn substitute(body: &Expr, params: &[String], args: &[Expr]) -> Expr {
             inner: Box::new(substitute(&chord.inner, params, args)),
         }),
         Expr::Context(ctx) => Expr::Context(Context {
-            pushes: ctx.pushes.clone(),
+            pushes: ctx
+                .pushes
+                .iter()
+                .map(|push| substitute_push(push, params, args))
+                .collect(),
             inner: Box::new(substitute(&ctx.inner, params, args)),
         }),
         Expr::Arp(arp) => Expr::Arp(Arp {
-            degree: arp.degree,
+            degree: resolve_slot(arp.degree.clone(), params, args, |token| {
+                parse_signed_i16_word(token)
+                    .expect("degree validated at the call site (value-params-plan)")
+            }),
             inner: Box::new(substitute(&arp.inner, params, args)),
         }),
         Expr::Transpose(transpose) => Expr::Transpose(Transpose {
@@ -285,6 +395,60 @@ fn substitute(body: &Expr, params: &[String], args: &[Expr]) -> Expr {
             inner: Box::new(substitute(&transpose.inner, params, args)),
         }),
         Expr::Literal(_) => body.clone(),
+    }
+}
+
+/// Substitute one push's value slot (see [`substitute`]).
+fn substitute_push<'a>(push: &Push, params: &[ParamDef], args: &[Arg<'a>]) -> Push {
+    match push {
+        Push::Tempo(slot) => Push::Tempo(resolve_slot(slot.clone(), params, args, |token| {
+            token
+                .parse()
+                .expect("tempo validated at the call site (value-params-plan)")
+        })),
+        Push::Inversion(slot) => {
+            Push::Inversion(resolve_slot(slot.clone(), params, args, |token| {
+                parse_inversion_count(token)
+                    .expect("inversion validated at the call site (value-params-plan)")
+            }))
+        }
+        Push::Velocity(slot) => Push::Velocity(resolve_slot(slot.clone(), params, args, |token| {
+            parse_velocity(token).expect("velocity validated at the call site (value-params-plan)")
+        })),
+        other => other.clone(),
+    }
+}
+
+/// Resolve one value slot: a [`Slot::Ref`] becomes the value argument bound
+/// to its parameter — a forwarded parameter defers as a `Slot::Ref` to the
+/// forwarding binding's parameter; a literal token converts with `convert`.
+/// A [`Slot::Value`] passes through unchanged.
+fn resolve_slot<T>(
+    slot: Slot<T>,
+    params: &[ParamDef],
+    args: &[Arg],
+    convert: impl FnOnce(&str) -> T,
+) -> Slot<T> {
+    let Slot::Ref(name) = slot else {
+        return slot;
+    };
+    let Some(i) = params.iter().position(|p| p.name == name) else {
+        // Invariant (value-params-plan.md): stored bodies only contain value
+        // references to their own parameters.
+        return Slot::Ref(name);
+    };
+    match &args[i] {
+        Arg::Value {
+            forward: Some(param),
+            ..
+        } => Slot::Ref(param.clone()),
+        Arg::Value {
+            token,
+            forward: None,
+        } => Slot::Value(convert(token)),
+        Arg::Expr(_) => {
+            unreachable!("`{name}` is an expression parameter, not a value parameter")
+        }
     }
 }
 
@@ -332,12 +496,112 @@ fn let_item<'a>(input: &'a str, scope: &mut Scope) -> PResult<'a, ()> {
     }
     // The body, with the parameters in scope (they shadow all outer names).
     let (rest, body) = expr(rest, scope, &params)?;
+    // The argument kind of each parameter, inferred from the body's use
+    // (plans/value-params-plan.md decision 1).
+    let params = collect_params(&params, &body, name_start)?;
     scope.define(Binding {
         name: name.to_string(),
         params,
         body,
     });
     Ok((rest, ()))
+}
+
+/// Infer each parameter's argument kind from the body's use: a parameter
+/// referenced at expression positions ([`Expr::Ref`]) is an [`ParamKind::Expr`],
+/// one referenced in a raw-word slot ([`Slot::Ref`]) is a [`ParamKind::Value`]
+/// feeding those slots. A parameter used in both positions is an error.
+/// Unused parameters default to expression kind (a call site parses an
+/// expression for them, harmlessly). `at` positions the mixed-use error.
+fn collect_params<'a>(
+    params: &[String],
+    body: &Expr,
+    at: &'a str,
+) -> Result<Vec<ParamDef>, nom::Err<MulErr<'a>>> {
+    // Per parameter: seen at expression position, and the value slots it feeds.
+    let mut uses: Vec<(bool, Vec<SlotKind>)> = params.iter().map(|_| (false, Vec::new())).collect();
+    collect_uses(body, params, &mut uses);
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let (expr_used, slots) = &uses[i];
+            if *expr_used && !slots.is_empty() {
+                return Err(nom::Err::Failure(MulErr::new(
+                    at,
+                    format!("parameter `{name}` is used as both a value and an expression"),
+                )));
+            }
+            Ok(ParamDef {
+                name: name.clone(),
+                kind: if *expr_used || slots.is_empty() {
+                    ParamKind::Expr
+                } else {
+                    ParamKind::Value(slots.clone())
+                },
+            })
+        })
+        .collect()
+}
+
+/// Walk a body, marking each parameter reference against `uses` (indexed
+/// like `params`). References to names outside `params` cannot occur in a
+/// stored body (functions-plan.md 1.2 / value-params-plan.md invariants) and
+/// are skipped.
+fn collect_uses(body: &Expr, params: &[String], uses: &mut [(bool, Vec<SlotKind>)]) {
+    // Mark one parameter reference: `expr` for an expression position,
+    // `Some(slot)` for a raw-word slot.
+    fn mark(
+        name: &str,
+        params: &[String],
+        uses: &mut [(bool, Vec<SlotKind>)],
+        slot: Option<SlotKind>,
+    ) {
+        let Some(i) = params.iter().position(|p| p == name) else {
+            return;
+        };
+        let (expr_used, slots) = &mut uses[i];
+        match slot {
+            None => *expr_used = true,
+            Some(slot) => {
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+    }
+    match body {
+        Expr::Ref(name) => mark(name, params, uses, None),
+        Expr::Sequence(exprs) | Expr::Concurrent(exprs) => {
+            for e in exprs {
+                collect_uses(e, params, uses);
+            }
+        }
+        Expr::Chord(chord) => collect_uses(&chord.inner, params, uses),
+        Expr::Context(ctx) => {
+            for push in &ctx.pushes {
+                match push {
+                    Push::Tempo(Slot::Ref(name)) => mark(name, params, uses, Some(SlotKind::Tempo)),
+                    Push::Inversion(Slot::Ref(name)) => {
+                        mark(name, params, uses, Some(SlotKind::Inversion))
+                    }
+                    Push::Velocity(Slot::Ref(name)) => {
+                        mark(name, params, uses, Some(SlotKind::Velocity))
+                    }
+                    _ => {}
+                }
+            }
+            collect_uses(&ctx.inner, params, uses);
+        }
+        Expr::Arp(arp) => {
+            if let Slot::Ref(name) = &arp.degree {
+                mark(name, params, uses, Some(SlotKind::ArpDegree));
+            }
+            collect_uses(&arp.inner, params, uses);
+        }
+        Expr::Transpose(transpose) => collect_uses(&transpose.inner, params, uses),
+        Expr::Literal(_) => {}
+    }
 }
 
 /// Validate a `let` name or parameter: it must start with an ASCII letter or
@@ -484,13 +748,19 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
                     )));
                 }
             };
-            let inversion = match parse_inversion_count(num) {
-                Some(count) => count,
-                None => {
-                    return Err(nom::Err::Failure(MulErr::new(
-                        count_start,
-                        format!("`inv` expects a whole number (got `{num}`)"),
-                    )));
+            // A value parameter of the binding being defined defers (a
+            // `Slot::Ref` placeholder, validated at the call site).
+            let inversion = if params.iter().any(|p| p == num) {
+                Slot::Ref(num.to_string())
+            } else {
+                match parse_inversion_count(num) {
+                    Some(count) => Slot::Value(count),
+                    None => {
+                        return Err(nom::Err::Failure(MulErr::new(
+                            count_start,
+                            format!("`inv` expects a whole number (got `{num}`)"),
+                        )));
+                    }
                 }
             };
             let (input, inner) = head_arg(input, scope, params, w)?;
@@ -511,19 +781,26 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
                     )));
                 }
             };
-            let degree = match parse_signed_i16_word(num) {
-                Some(0) => {
-                    return Err(nom::Err::Failure(MulErr::new(
-                        degree_start,
-                        ZERO_NOTE.to_string(),
-                    )));
-                }
-                Some(degree) => degree,
-                None => {
-                    return Err(nom::Err::Failure(MulErr::new(
-                        degree_start,
-                        format!("`arp` expects a degree (got `{num}`)"),
-                    )));
+            // A value parameter of the binding being defined defers: the
+            // degree is a `Slot::Ref` placeholder, validated at the call
+            // site (plans/value-params-plan.md).
+            let degree = if params.iter().any(|p| p == num) {
+                Slot::Ref(num.to_string())
+            } else {
+                match parse_signed_i16_word(num) {
+                    Some(0) => {
+                        return Err(nom::Err::Failure(MulErr::new(
+                            degree_start,
+                            ZERO_NOTE.to_string(),
+                        )));
+                    }
+                    Some(degree) => Slot::Value(degree),
+                    None => {
+                        return Err(nom::Err::Failure(MulErr::new(
+                            degree_start,
+                            format!("`arp` expects a degree (got `{num}`)"),
+                        )));
+                    }
                 }
             };
             let (input, inner) = head_arg(input, scope, params, w)?;
@@ -569,13 +846,19 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
             let input = skip_ws(input);
             let tempo_start = input;
             let (input, num) = word(input)?;
-            let tempo: u16 = match num.parse() {
-                Ok(t) => t,
-                Err(_) => {
-                    return Err(nom::Err::Failure(MulErr::new(
-                        tempo_start,
-                        "`tempo` expects a number",
-                    )));
+            // A value parameter of the binding being defined defers (a
+            // `Slot::Ref` placeholder, validated at the call site).
+            let tempo = if params.iter().any(|p| p == num) {
+                Slot::Ref(num.to_string())
+            } else {
+                match num.parse() {
+                    Ok(t) => Slot::Value(t),
+                    Err(_) => {
+                        return Err(nom::Err::Failure(MulErr::new(
+                            tempo_start,
+                            "`tempo` expects a number",
+                        )));
+                    }
                 }
             };
             let (input, inner) = head_arg(input, scope, params, w)?;
@@ -645,13 +928,19 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
                     )));
                 }
             };
-            let velocity = match parse_velocity(num) {
-                Some(velocity) => velocity,
-                None => {
-                    return Err(nom::Err::Failure(MulErr::new(
-                        velocity_start,
-                        format!("`vel` expects a velocity 0-127 (got `{num}`)"),
-                    )));
+            // A value parameter of the binding being defined defers (a
+            // `Slot::Ref` placeholder, validated at the call site).
+            let velocity = if params.iter().any(|p| p == num) {
+                Slot::Ref(num.to_string())
+            } else {
+                match parse_velocity(num) {
+                    Some(velocity) => Slot::Value(velocity),
+                    None => {
+                        return Err(nom::Err::Failure(MulErr::new(
+                            velocity_start,
+                            format!("`vel` expects a velocity 0-127 (got `{num}`)"),
+                        )));
+                    }
                 }
             };
             let (input, inner) = head_arg(input, scope, params, w)?;
@@ -694,10 +983,14 @@ fn head_arg<'a>(input: &'a str, scope: &Scope, params: &[String], head: &str) ->
 
 /// Apply a scope binding: a constant (arity 0) clones its body in place —
 /// constant references never consume a following expression; a function
-/// (arity n >= 1) parses the next n expressions as arguments and substitutes
-/// them through a clone of the body (decision 3: one expression per
-/// parameter; `foo 1 3` with `foo` arity 1 means argument `1`, then `3` is a
-/// separate expression).
+/// (arity n >= 1) parses the next n arguments — one per parameter, per the
+/// parameter's kind (plans/value-params-plan.md decision 3): an expression
+/// parameter consumes one expression (decision 3 of functions-plan.md: `foo
+/// 1 3` with `foo` arity 1 means argument `1`, then `3` is a separate
+/// expression), a value parameter consumes one raw word, validated against
+/// the head slots the parameter feeds (or forwarded when the word names a
+/// parameter of the binding being defined) — and substitutes them through a
+/// clone of the body.
 fn apply_binding<'a>(
     name: &str,
     binding: &Binding,
@@ -711,23 +1004,50 @@ fn apply_binding<'a>(
     }
     let mut args = Vec::with_capacity(binding.params.len());
     let mut rest = input;
-    for _ in 0..binding.params.len() {
-        match expr(rest, scope, params) {
-            Ok((next, e)) => {
-                args.push(e);
+    for param in &binding.params {
+        match &param.kind {
+            ParamKind::Expr => match expr(rest, scope, params) {
+                Ok((next, e)) => {
+                    args.push(Arg::Expr(e));
+                    rest = next;
+                }
+                // A real error inside an argument (unknown word, `let` in a
+                // block, ...) propagates; only a missing expression becomes an
+                // arity error.
+                Err(nom::Err::Failure(e)) => return Err(nom::Err::Failure(e)),
+                Err(_) => {
+                    let n = binding.params.len();
+                    let plural = if n == 1 { "" } else { "s" };
+                    return Err(nom::Err::Failure(MulErr::new(
+                        word_start,
+                        format!("`{name}` expects {n} argument{plural}"),
+                    )));
+                }
+            },
+            ParamKind::Value(slots) => {
+                let value_start = skip_ws(rest);
+                let (next, token) = match word(value_start) {
+                    Ok(ok) => ok,
+                    Err(_) => {
+                        return Err(nom::Err::Failure(MulErr::new(
+                            value_start,
+                            format!("`{name}`'s parameter `{}` expects a value", param.name),
+                        )));
+                    }
+                };
+                // A word naming a parameter of the binding being defined
+                // forwards: the value is resolved when that binding is
+                // applied, so no validation here (decision 4).
+                let forward = params.iter().find(|p| *p == token).cloned();
+                if forward.is_none() {
+                    for slot in slots {
+                        if let Err(message) = slot.validate(token) {
+                            return Err(nom::Err::Failure(MulErr::new(value_start, message)));
+                        }
+                    }
+                }
+                args.push(Arg::Value { token, forward });
                 rest = next;
-            }
-            // A real error inside an argument (unknown word, `let` in a
-            // block, ...) propagates; only a missing expression becomes an
-            // arity error.
-            Err(nom::Err::Failure(e)) => return Err(nom::Err::Failure(e)),
-            Err(_) => {
-                let n = binding.params.len();
-                let plural = if n == 1 { "" } else { "s" };
-                return Err(nom::Err::Failure(MulErr::new(
-                    word_start,
-                    format!("`{name}` expects {n} argument{plural}"),
-                )));
             }
         }
     }
@@ -1525,7 +1845,7 @@ mod tests {
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Tempo(60)],
+                pushes: vec![Push::Tempo(Slot::Value(60))],
                 inner: Box::new(Expr::Sequence(vec![
                     note(1, 0),
                     Expr::Literal(Literal::Pause),
@@ -1683,7 +2003,7 @@ dorian F5 tempo 60 len 1/4 {
             inner: Box::new(Expr::Context(Context {
                 pushes: vec![Push::Tonic(5), Push::Octave(5)],
                 inner: Box::new(Expr::Context(Context {
-                    pushes: vec![Push::Tempo(60)],
+                    pushes: vec![Push::Tempo(Slot::Value(60))],
                     inner: Box::new(Expr::Context(Context {
                         pushes: vec![Push::Duration(Duration::new(1, 4))],
                         inner: Box::new(inner),
@@ -2215,7 +2535,15 @@ G major {
             let binding = scope
                 .lookup(name)
                 .unwrap_or_else(|| panic!("prelude is missing `{name}`"));
-            assert_eq!(binding.params, ["a"], "`{name}` should take one parameter");
+            assert_eq!(
+                binding
+                    .params
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["a"],
+                "`{name}` should take one parameter"
+            );
             let is_chord = matches!(binding.body, Expr::Chord(_));
             let is_scale = matches!(binding.body, Expr::Context(_));
             assert!(
@@ -2497,7 +2825,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Inversion(1)],
+                pushes: vec![Push::Inversion(Slot::Value(1))],
                 inner: Box::new(note(1, 0)),
             })]
         );
@@ -2511,7 +2839,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Context(Context {
-                pushes: vec![Push::Inversion(-2)],
+                pushes: vec![Push::Inversion(Slot::Value(-2))],
                 inner: Box::new(Expr::Literal(Literal::Notes(
                     vec![n(1, 0), n(3, 0), n(5, 0)],
                     None
@@ -2523,7 +2851,7 @@ G major {
         // The count itself can be multi-digit.
         let mul = parse("inv 12 1").unwrap();
         match &mul.exprs()[0] {
-            Expr::Context(c) => assert_eq!(c.pushes, vec![Push::Inversion(12)]),
+            Expr::Context(c) => assert_eq!(c.pushes, vec![Push::Inversion(Slot::Value(12))]),
             other => panic!("expected a context, got {other:?}"),
         }
     }
@@ -2538,7 +2866,7 @@ G major {
                 assert_eq!(c.pushes, vec![Push::Duration(Duration::new(1, 4))]);
                 match &*c.inner {
                     Expr::Context(inner) => {
-                        assert_eq!(inner.pushes, vec![Push::Inversion(2)]);
+                        assert_eq!(inner.pushes, vec![Push::Inversion(Slot::Value(2))]);
                         assert_eq!(*inner.inner, note(1, 0));
                     }
                     other => panic!("expected an inversion context, got {other:?}"),
@@ -2552,11 +2880,11 @@ G major {
             mul.exprs(),
             &[Expr::Sequence(vec![
                 Expr::Context(Context {
-                    pushes: vec![Push::Inversion(1)],
+                    pushes: vec![Push::Inversion(Slot::Value(1))],
                     inner: Box::new(note(3, 0)),
                 }),
                 Expr::Context(Context {
-                    pushes: vec![Push::Inversion(1)],
+                    pushes: vec![Push::Inversion(Slot::Value(1))],
                     inner: Box::new(note(3, 0)),
                 }),
             ])]
@@ -2573,7 +2901,7 @@ G major {
                 assert_eq!(c.spec, vec![0, 4, 7]);
                 match &*c.inner {
                     Expr::Context(inner) => {
-                        assert_eq!(inner.pushes, vec![Push::Inversion(1)]);
+                        assert_eq!(inner.pushes, vec![Push::Inversion(Slot::Value(1))]);
                         assert_eq!(*inner.inner, note(1, 0));
                     }
                     other => panic!("expected an inversion context, got {other:?}"),
@@ -2620,7 +2948,7 @@ G major {
         assert_eq!(
             mul.exprs(),
             &[Expr::Arp(Arp {
-                degree: 1,
+                degree: Slot::Value(1),
                 inner: Box::new(note(1, 0)),
             })]
         );
@@ -2628,7 +2956,7 @@ G major {
         let mul = parse("arp -1 1").unwrap();
         match &mul.exprs()[0] {
             Expr::Arp(a) => {
-                assert_eq!(a.degree, -1);
+                assert_eq!(a.degree, Slot::Value(-1));
                 assert_eq!(*a.inner, note(1, 0));
             }
             other => panic!("expected an arp, got {other:?}"),
@@ -2636,7 +2964,7 @@ G major {
         // The degree itself can be multi-digit.
         let mul = parse("arp 12 1").unwrap();
         match &mul.exprs()[0] {
-            Expr::Arp(a) => assert_eq!(a.degree, 12),
+            Expr::Arp(a) => assert_eq!(a.degree, Slot::Value(12)),
             other => panic!("expected an arp, got {other:?}"),
         }
     }
@@ -2648,7 +2976,7 @@ G major {
         let mul = parse_with_prelude("arp 1 M 2").unwrap();
         match &mul.exprs()[0] {
             Expr::Arp(a) => {
-                assert_eq!(a.degree, 1);
+                assert_eq!(a.degree, Slot::Value(1));
                 match &*a.inner {
                     Expr::Chord(c) => {
                         assert_eq!(c.spec, vec![0, 4, 7]);
@@ -2708,6 +3036,145 @@ G major {
         assert_eq!(
             parse("let f a = arp 1 a\nf 3").unwrap().exprs(),
             parse("arp 1 3").unwrap().exprs()
+        );
+    }
+
+    // -- Value parameters (plans/value-params-plan.md) -------------------------
+
+    #[test]
+    fn value_parameters_forward_into_arp_degrees() {
+        // The motivating case: `let f c1 c2 a = { arp c1 a arp c2 a }` +
+        // `f 1 -1 { 1 3 5 }` is the hand-written
+        // `{ arp 1 { 1 3 5 } arp -1 { 1 3 5 } }`.
+        assert_eq!(
+            parse("let f c1 c2 a = { arp c1 a arp c2 a }\nf 1 -1 { 1 3 5 }")
+                .unwrap()
+                .exprs(),
+            parse("{ arp 1 { 1 3 5 } arp -1 { 1 3 5 } }")
+                .unwrap()
+                .exprs()
+        );
+        // A value parameter may feed the same slot twice.
+        assert_eq!(
+            parse("let f c a = { arp c a arp c a }\nf 2 1")
+                .unwrap()
+                .exprs(),
+            parse("{ arp 2 1 arp 2 1 }").unwrap().exprs()
+        );
+        // ... and a function may mix value and expression parameters.
+        assert_eq!(
+            parse("let f c a = arp c a\nlet g c x = f c x\ng 2 1")
+                .unwrap()
+                .exprs(),
+            parse("arp 2 1").unwrap().exprs()
+        );
+        // Unused parameters default to expression kind.
+        assert_eq!(
+            parse("let f c a = { a }\nf 1 2").unwrap().exprs(),
+            parse("{ 2 }").unwrap().exprs()
+        );
+    }
+
+    #[test]
+    fn value_parameters_forward_into_inv_vel_and_tempo() {
+        // The same deferral works for every phase-1 integer slot.
+        assert_eq!(
+            parse("let f n a = inv n a\nf 2 1_3_5").unwrap().exprs(),
+            parse("inv 2 1_3_5").unwrap().exprs()
+        );
+        assert_eq!(
+            parse("let v n a = vel n a\nv 100 1").unwrap().exprs(),
+            parse("vel 100 1").unwrap().exprs()
+        );
+        assert_eq!(
+            parse("let t n a = tempo n a\nt 60 1").unwrap().exprs(),
+            parse("tempo 60 1").unwrap().exprs()
+        );
+    }
+
+    #[test]
+    fn value_parameters_forward_through_chains() {
+        // `g` forwards its parameter into `f`'s value slot: `g`'s stored
+        // body defers as a `Slot::Ref` to `g`'s own parameter, resolved
+        // when `g` is applied.
+        let text = "let f c a = arp c a\nlet g c a = f c a\ng 2 { 1 3 }";
+        assert_eq!(
+            parse(text).unwrap().exprs(),
+            parse("arp 2 { 1 3 }").unwrap().exprs()
+        );
+        // Three levels: the forward hops one binding per application.
+        let text = "let f c a = arp c a\nlet g c a = f c a\nlet h c a = g c a\nh 2 1";
+        assert_eq!(
+            parse(text).unwrap().exprs(),
+            parse("arp 2 1").unwrap().exprs()
+        );
+        // A value parameter may also feed a nested function's slot directly.
+        assert_eq!(
+            parse("let f c a = arp c a\nlet g c = f c 1\ng 2")
+                .unwrap()
+                .exprs(),
+            parse("arp 2 1").unwrap().exprs()
+        );
+    }
+
+    #[test]
+    fn value_parameter_constants_work() {
+        // A constant body may hold a value slot with a literal token; using
+        // the constant clones it like any other body.
+        assert_eq!(
+            parse("let h = arp 3 1\nh").unwrap().exprs(),
+            parse("arp 3 1").unwrap().exprs()
+        );
+    }
+
+    #[test]
+    fn rejects_bad_value_arguments() {
+        // The token is validated against the head slots the parameter feeds,
+        // with the head's own error message at the call site.
+        let err = parse("let f c a = arp c a\nf x 1").unwrap_err();
+        assert!(err.contains("`arp` expects a degree (got `x`)"), "{err}");
+        let err = parse("let f c a = arp c a\nf 0 1").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        let err = parse("let f n a = inv n a\nf abc 1").unwrap_err();
+        assert!(err.contains("expects a whole number"), "{err}");
+        let err = parse("let v n a = vel n a\nv 200 1").unwrap_err();
+        assert!(err.contains("expects a velocity 0-127"), "{err}");
+        let err = parse("let t n a = tempo n a\nt abc 1").unwrap_err();
+        assert!(err.contains("`tempo` expects a number"), "{err}");
+        // A missing or malformed value argument names the parameter.
+        let err = parse("let f c a = arp c a\nf").unwrap_err();
+        assert!(err.contains("`f`'s parameter `c` expects a value"), "{err}");
+        let err = parse("let f c a = arp c a\nf { 1 } 2").unwrap_err();
+        assert!(err.contains("`f`'s parameter `c` expects a value"), "{err}");
+    }
+
+    #[test]
+    fn rejects_mixed_use_parameters() {
+        // A parameter used as both a value and an expression is an error at
+        // definition time (plans/value-params-plan.md decision 1).
+        let err = parse("let f c a = { arp c a c }").unwrap_err();
+        assert!(
+            err.contains("used as both a value and an expression"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn value_parameters_may_feed_several_slots() {
+        // A parameter used in two different value slots is fine: the token
+        // is validated against every slot it feeds (here `arp` and `inv`).
+        assert_eq!(
+            parse("let f c a = { arp c a inv c 1 }\nf 2 3")
+                .unwrap()
+                .exprs(),
+            parse("{ arp 2 3 inv 2 1 }").unwrap().exprs()
+        );
+        // ... but a token invalid for one of them errors at the call site
+        // (200 is a degree and an inversion count, but no velocity).
+        let err = parse("let f c a = { arp c a vel c 1 }\nf 200 3").unwrap_err();
+        assert!(
+            err.contains("`vel` expects a velocity 0-127 (got `200`)"),
+            "{err}"
         );
     }
 

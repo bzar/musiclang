@@ -55,7 +55,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::mil::{Note, PlayEvent, Stack, Statement, Value};
-use crate::mul::{Context, Expr, Literal, Mul, NoteTok, Push};
+use crate::mul::{Context, Expr, Literal, Mul, NoteTok, Push, Slot};
 
 /// Compile a MUL program into MIL statements.
 pub fn compile(mul: &Mul) -> Vec<Statement> {
@@ -156,7 +156,7 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
             // statement pushes the derived Scale and the identity chord),
             // compile the inner expression inside it, close it. Positive
             // degrees shift down by one like every note.
-            let mut out = vec![Statement::Arp(mil_degree(arp.degree))];
+            let mut out = vec![Statement::Arp(mil_degree(slot_value(&arp.degree)))];
             out.extend(compile_expr(&arp.inner, state));
             out.push(Statement::Pop(Stack::Chord));
             out.push(Statement::Pop(Stack::Scale));
@@ -239,6 +239,16 @@ fn compile_context(ctx: &Context, state: &mut State) -> Vec<Statement> {
     out
 }
 
+/// The resolved literal of a value slot. Invariant (plans/value-params-plan.md):
+/// `let` bodies are substituted at parse time, so a value parameter reference
+/// never reaches the compiler.
+fn slot_value<T: Clone>(slot: &Slot<T>) -> T {
+    match slot {
+        Slot::Value(value) => value.clone(),
+        Slot::Ref(name) => unreachable!("unsubstituted `let` value parameter `{name}`"),
+    }
+}
+
 /// The stack a push/pop targets.
 fn stack_of(push: &Push) -> Stack {
     match push {
@@ -259,15 +269,15 @@ fn push_statement(push: &Push) -> Statement {
         Push::Scale(scale) => Value::Scale(scale.clone()),
         Push::Tonic(tonic) => Value::Tonic(*tonic),
         Push::Octave(octave) => Value::Octave(*octave),
-        Push::Tempo(tempo) => Value::Tempo(*tempo),
+        Push::Tempo(tempo) => Value::Tempo(slot_value(tempo)),
         Push::Duration(duration) => Value::Duration(duration.to_256ths()),
-        Push::Inversion(inversion) => Value::Inversion(*inversion),
+        Push::Inversion(inversion) => Value::Inversion(slot_value(inversion)),
         Push::Instrument { bank, program } => Value::Instrument {
             bank: *bank,
             program: *program,
         },
         Push::Track(track) => Value::Track(*track),
-        Push::Velocity(velocity) => Value::Velocity(*velocity),
+        Push::Velocity(velocity) => Value::Velocity(slot_value(velocity)),
     };
     Statement::Push(stack_of(push), value)
 }
@@ -459,6 +469,34 @@ SYNC 0 1 2 3
             compile_to_text("let c = { 1 3 5 }\n{ 1 c 3 }"),
             "PLAY 0\nPLAY 0 2 4\nPLAY 2\n"
         );
+    }
+
+    // -- Value parameters (plans/value-params-plan.md) -------------------------
+
+    #[test]
+    fn golden_value_parameter_matches_hand_written() {
+        // The motivating case: value parameters forwarded into arp degrees
+        // compile byte-identically to the hand-written arps.
+        assert_eq!(
+            compile_to_text("let f c1 c2 a = { arp c1 a arp c2 a }\nf 1 -1 { 1 3 5 }"),
+            compile_to_text("{ arp 1 { 1 3 5 } arp -1 { 1 3 5 } }")
+        );
+    }
+
+    #[test]
+    fn golden_value_parameters_match_hand_written_for_every_slot() {
+        // Every phase-1 integer slot accepts a value parameter, compiling
+        // to identical MIL as its hand-written equivalent.
+        for (sugar, plain) in [
+            ("let f c a = arp c a\nf 2 1", "arp 2 1"),
+            ("let f c a = inv c a\nf 1 1_3_5", "inv 1 1_3_5"),
+            ("let f c a = vel c a\nf 100 1", "vel 100 1"),
+            ("let f c a = tempo c a\nf 60 1", "tempo 60 1"),
+            // Forwarding through a chain of functions.
+            ("let f c a = arp c a\nlet g c a = f c a\ng 2 1", "arp 2 1"),
+        ] {
+            assert_eq!(compile_to_text(sugar), compile_to_text(plain), "{sugar}");
+        }
     }
 
     // -- `Scale` / `Chord` heads (Step 2 of functions-plan.md) ----------------
@@ -1463,6 +1501,12 @@ SYNC 0 1 2
             "vel 127 { 1 2 3 }",
             "vel 50 vel 30 1",
             "len 1/4 vel 64 M 1",
+            // Value parameters (plans/value-params-plan.md).
+            "let f c1 c2 a = { arp c1 a arp c2 a }\nf 1 -1 { 1 3 5 }",
+            "let f c a = inv c a\nf 1 1_3_5",
+            "let f c a = vel c a\nf 100 1",
+            "let f c a = tempo c a\nf 60 1",
+            "let f c a = arp c a\nlet g c a = f c a\ng 2 1",
         ] {
             assert_balanced(text);
         }

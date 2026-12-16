@@ -119,6 +119,20 @@ pub struct Chord {
     pub inner: Box<Expr>,
 }
 
+/// A raw (non-expression) value slot: either a resolved literal or a
+/// reference to a `let` value parameter. **Transient sugar** (like
+/// [`Expr::Ref`], plans/value-params-plan.md): `Slot::Ref` exists only
+/// inside unapplied function bodies, between parsing and parse-time
+/// substitution, and must never reach the compiler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slot<T> {
+    /// A resolved literal value.
+    Value(T),
+    /// A reference to a `let` value parameter — the argument is unknown
+    /// until the call site.
+    Ref(String),
+}
+
 /// An arp expression: `arp N <expr>` — a chord scale head (roadmap.md).
 ///
 /// The compiler opens an arpeggio context around the inner expression: the
@@ -131,8 +145,9 @@ pub struct Arp {
     /// 1-based degree in the parent scale: the note the arpeggio is built
     /// from (`1` is the tonic, `-1` the note before it). The MUL → MIL
     /// compiler shifts positive degrees down by one like every note, so
-    /// `arp 1` becomes `ARP 0`.
-    pub degree: i16,
+    /// `arp 1` becomes `ARP 0`. A [`Slot::Ref`] is a value parameter
+    /// forwarded into the degree (transient sugar).
+    pub degree: Slot<i16>,
     /// The wrapped expression, played in the derived chord scale.
     pub inner: Box<Expr>,
 }
@@ -178,16 +193,18 @@ pub enum Push {
     Tonic(u8),
     /// An octave, e.g. the `5` in `F5`.
     Octave(u8),
-    /// `tempo 60` — BPM.
-    Tempo(u16),
+    /// `tempo 60` — BPM. A [`Slot::Ref`] is a value parameter forwarded
+    /// into the BPM (transient sugar).
+    Tempo(Slot<u16>),
     /// `len 1/4` — a note duration (a fraction of a whole note; the `len`
     /// head, roadmap.md). A note's own `/den[.]` shorthand is not a push:
     /// it rides the literal ([`Literal::Notes`]) instead.
     Duration(Duration),
     /// `inv N ...` — a chord inversion count (roadmap.md): the MIDI renderer
     /// moves the chord's lowest tone N octaves up (highest tone down for
-    /// negative N) around the wrapped expression.
-    Inversion(i16),
+    /// negative N) around the wrapped expression. A [`Slot::Ref`] is a value
+    /// parameter forwarded into the count (transient sugar).
+    Inversion(Slot<i16>),
     /// An instrument: a bank and a General MIDI program number (`Instrument
     /// N` pushes bank 0; the `B/N` form pushes bank B). Bank 128 is the GM/SF2
     /// percussion bank, which the MIDI renderer routes to the drum channel.
@@ -201,8 +218,10 @@ pub enum Push {
     Track(u8),
     /// `vel N ...` — a note velocity (roadmap.md): an unsigned integer
     /// 0–127 pushed to the Velocity stack around the wrapped expression;
-    /// the MIDI renderer sounds every played note inside with it.
-    Velocity(u8),
+    /// the MIDI renderer sounds every played note inside with it. A
+    /// [`Slot::Ref`] is a value parameter forwarded into the velocity
+    /// (transient sugar).
+    Velocity(Slot<u8>),
 }
 
 /// A literal note value: the leaves of the expression tree.
@@ -396,12 +415,12 @@ mod tests {
     fn context_stacks_pushes_around_an_inner_expression() {
         // `tempo 60 { 1 - }`: tempo wraps a sequence of a note and a pause.
         let e = ctx(
-            vec![Push::Tempo(60)],
+            vec![Push::Tempo(Slot::Value(60))],
             Expr::Sequence(vec![note(1), pause()]),
         );
         match e {
             Expr::Context(c) => {
-                assert_eq!(c.pushes, vec![Push::Tempo(60)]);
+                assert_eq!(c.pushes, vec![Push::Tempo(Slot::Value(60))]);
                 assert!(matches!(*c.inner, Expr::Sequence(_)));
             }
             other => panic!("expected a context, got {other:?}"),
@@ -455,7 +474,7 @@ mod tests {
             ctx(
                 vec![Push::Tonic(5), Push::Octave(5)],
                 ctx(
-                    vec![Push::Tempo(60)],
+                    vec![Push::Tempo(Slot::Value(60))],
                     ctx(vec![Push::Duration(Duration::new(1, 4))], inner.clone()),
                 ),
             ),
@@ -478,7 +497,7 @@ mod tests {
         let Expr::Context(tempo) = &*tonic.inner else {
             panic!("tempo context")
         };
-        assert_eq!(tempo.pushes, vec![Push::Tempo(60)]);
+        assert_eq!(tempo.pushes, vec![Push::Tempo(Slot::Value(60))]);
 
         let Expr::Context(duration) = &*tempo.inner else {
             panic!("duration context")
