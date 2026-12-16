@@ -25,6 +25,13 @@
 //! never sees repetition. The count may be more than one digit; `0x` wraps
 //! nothing (an empty sequence).
 //!
+//! # Transposition (`<N a`, `>N a`, `<<N a`, `>>N a`)
+//!
+//! A word of `<`s or `>`s followed by a count is a transposition head
+//! (roadmap.md): the count is part of the head word — semitones for `<`/`>`
+//! (`<` down, `>` up), octaves of 12 semitones for `<<`/`>>` — and resolves
+//! to the signed count the compiler wraps the inner expression in (`TRPO`).
+//!
 //! # Note durations
 //!
 //! Notes and chords carry an optional duration shorthand — a `/` and a
@@ -62,7 +69,9 @@ use nom::{
 
 use crate::mil::{NoteDuration, Scale};
 
-use super::{Arp, Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, letter_semitones};
+use super::{
+    Arp, Chord, Context, Duration, Expr, Literal, Mul, NoteTok, Push, Transpose, letter_semitones,
+};
 
 /// Result of a MUL parse function: the remaining input and the parsed value,
 /// or a [`MulErr`].
@@ -270,6 +279,10 @@ fn substitute(body: &Expr, params: &[String], args: &[Expr]) -> Expr {
         Expr::Arp(arp) => Expr::Arp(Arp {
             degree: arp.degree,
             inner: Box::new(substitute(&arp.inner, params, args)),
+        }),
+        Expr::Transpose(transpose) => Expr::Transpose(Transpose {
+            semitones: transpose.semitones,
+            inner: Box::new(substitute(&transpose.inner, params, args)),
         }),
         Expr::Literal(_) => body.clone(),
     }
@@ -522,6 +535,29 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
                 }),
             ))
         }
+        // `<N a`, `>N a`, `<<N a`, `>>N a` (roadmap.md): transposition
+        // heads. The count is part of the head word — semitones for `<`/`>`,
+        // octaves (12 semitones each) for `<<`/`>>` — and the direction is
+        // the sign; exactly one wrapped expression follows. Compiles to
+        // `TRPO <semitones> a POP Tonic POP Octave`.
+        Some(WordKind::Transpose(semitones)) => {
+            let Some(semitones) = semitones else {
+                return Err(nom::Err::Failure(MulErr::new(
+                    word_start,
+                    format!(
+                        "`{w}` is not a transposition head: expected `<N`, `>N`, `<<N` or `>>N`"
+                    ),
+                )));
+            };
+            let (input, inner) = head_arg(input, scope, params, w)?;
+            Ok((
+                input,
+                Expr::Transpose(Transpose {
+                    semitones,
+                    inner: Box::new(inner),
+                }),
+            ))
+        }
         // Repetition (`Nx a`, roadmap.md): desugars at parse time to a
         // sequence of N copies of the wrapped expression — `3x { 1 2 }` is
         // `{ { 1 2 } { 1 2 } { 1 2 } }`. `0x` wraps nothing.
@@ -593,6 +629,33 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
             };
             let (input, inner) = head_arg(input, scope, params, w)?;
             Ok((input, context_expr(vec![Push::Duration(duration)], inner)))
+        }
+        // `vel N a` (roadmap.md): the velocity word is a raw unsigned
+        // integer 0–127 (not an expression), then exactly one wrapped
+        // expression. Compiles like any context: push Velocity N around
+        // `a`, pop after.
+        Some(WordKind::Vel) => {
+            let velocity_start = skip_ws(input);
+            let (input, num) = match word(velocity_start) {
+                Ok(ok) => ok,
+                Err(_) => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        velocity_start,
+                        "`vel` expects a velocity",
+                    )));
+                }
+            };
+            let velocity = match parse_velocity(num) {
+                Some(velocity) => velocity,
+                None => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        velocity_start,
+                        format!("`vel` expects a velocity 0-127 (got `{num}`)"),
+                    )));
+                }
+            };
+            let (input, inner) = head_arg(input, scope, params, w)?;
+            Ok((input, context_expr(vec![Push::Velocity(velocity)], inner)))
         }
         Some(WordKind::Pitch { tonic, octave }) => {
             let mut pushes = vec![Push::Tonic(tonic)];
@@ -698,6 +761,11 @@ enum WordKind {
     /// scale is derived from the Nth degree of the current scale and opened
     /// around `a`.
     Arp,
+    /// `<N`, `>N`, `<<N`, `>>N` — transposition heads (roadmap.md): the
+    /// word carries the direction and count (semitones for `<`/`>`, octaves
+    /// for `<<`/`>>`), resolved to a signed semitone count; `None` is a
+    /// misshapen word (`<`, `<x`, `>>>3`) that errors at the head.
+    Transpose(Option<i16>),
     /// `Nx` — a repetition count (`3x`, `12x`): the following expression is
     /// repeated N times (roadmap.md).
     Repeat(u16),
@@ -709,6 +777,9 @@ enum WordKind {
     /// `len` — a duration fraction word follows (`len 1/4 a`, roadmap.md):
     /// the fraction is pushed to the Duration stack around `a`.
     Len,
+    /// `vel` — an unsigned velocity word follows (`vel N a`, roadmap.md):
+    /// N (0–127) is pushed to the Velocity stack around `a`.
+    Vel,
     Pitch {
         tonic: u8,
         octave: Option<u8>,
@@ -720,10 +791,11 @@ enum WordKind {
 /// complete expression (yet) or is malformed.
 ///
 /// The base language knows only the primitives: `Scale`/`Chord` heads,
-/// `Instrument`, `len`, repetition counts (`3x`), `tempo`, pitch names,
-/// notes (with `/den[.]` duration shorthands), and pause. The chord and
-/// scale vocabulary (`M`, `m7`, `dorian`, `I`, ...) is prelude sugar resolved
-/// against the scope before this runs, so it never appears here.
+/// `Instrument`, `len`, `inv`, `arp`, `vel`, repetition counts (`3x`),
+/// `tempo`, pitch names, notes (with `/den[.]` duration shorthands), and
+/// pause. The chord and scale vocabulary (`M`, `m7`, `dorian`, `I`, ...) is
+/// prelude sugar resolved against the scope before this runs, so it never
+/// appears here.
 ///
 /// Checks are ordered so that longer keywords win over shorter, overlapping
 /// forms (`Scale`/`Chord` before a pitch name starting with `C`).
@@ -732,11 +804,11 @@ fn classify_word(w: &str) -> Option<WordKind> {
     if w.eq_ignore_ascii_case("tempo") {
         return Some(WordKind::Tempo);
     }
-    // `Scale`/`Chord`/`inv`/`arp`/`Instrument`/`len` (case-sensitive, Step 2
-    // of functions-plan.md and roadmap.md); their spec/count/degree/number/
-    // fraction word is read next, as a raw word. Checked before pitch names
-    // so a `C`-initial word is not mistaken for a pitch (and `arp` is not
-    // mistaken for one starting with `A`).
+    // `Scale`/`Chord`/`inv`/`arp`/`Instrument`/`len`/`vel` (case-sensitive,
+    // Step 2 of functions-plan.md and roadmap.md); their spec/count/degree/
+    // number/fraction/velocity word is read next, as a raw word. Checked
+    // before pitch names so a `C`-initial word is not mistaken for a pitch
+    // (and `arp` is not mistaken for one starting with `A`).
     match w {
         "Scale" => return Some(WordKind::Scale),
         "Chord" => return Some(WordKind::ChordSpec),
@@ -744,9 +816,17 @@ fn classify_word(w: &str) -> Option<WordKind> {
         "arp" => return Some(WordKind::Arp),
         "Instrument" => return Some(WordKind::Instrument),
         "len" => return Some(WordKind::Len),
+        "vel" => return Some(WordKind::Vel),
         _ => {}
     }
     let first = w.chars().next()?;
+    // Transposition heads (roadmap.md): `<N`, `>N`, `<<N`, `>>N`. The count
+    // is part of the head word (no sign — the symbol is the direction); any
+    // misshapen word (`<`, `<x`, `>>>3`) still classifies as a transposition
+    // so the head can report a dedicated error.
+    if first == '<' || first == '>' {
+        return Some(WordKind::Transpose(parse_transpose_count(w)));
+    }
     // Pitch names (start with a pitch letter, e.g. `C4`, `A#4`, `G`).
     if letter_semitones(first).is_some() {
         let (tonic, octave) = parse_pitch_name(w)?;
@@ -910,6 +990,17 @@ fn parse_inversion_count(w: &str) -> Option<i16> {
     parse_signed_i16_word(w)
 }
 
+/// Parse a velocity word: one or more ASCII digits in the MIDI range 0–127
+/// (roadmap.md). A negative, out-of-range, or non-numeric word is no
+/// velocity.
+fn parse_velocity(w: &str) -> Option<u8> {
+    if w.is_empty() || !w.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let velocity: u16 = w.parse().ok()?;
+    (velocity <= u16::from(crate::mil::MAX_VELOCITY)).then_some(velocity as u8)
+}
+
 /// Parse a signed whole-number word: an optional `-` followed by one or more
 /// ASCII digits, in `i16` range. Shared by inversion counts and chord-spec
 /// tones.
@@ -924,6 +1015,35 @@ fn parse_signed_i16_word(w: &str) -> Option<i16> {
     let magnitude: i32 = digits.parse().ok()?;
     let signed = if negative { -magnitude } else { magnitude };
     i16::try_from(signed).ok()
+}
+
+/// Parse a transposition head word (roadmap.md): `<N` / `>N` (N semitones,
+/// `<` down, `>` up) or `<<N` / `>>N` (N octaves of 12 semitones). The
+/// count is one or more ASCII digits — no sign: the symbol is the
+/// direction — and the signed result must fit the MIL `TRPO` count (`i16`).
+/// `None` is a misshapen word (`<`, `<x`, `<>3`, `>>>3`, out of range).
+fn parse_transpose_count(w: &str) -> Option<i16> {
+    let up = w.starts_with('>');
+    let mark = if up { '>' } else { '<' };
+    let marks = w.chars().take_while(|&c| c == mark).count();
+    if marks > 2 {
+        return None;
+    }
+    let digits = &w[marks..];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count: i32 = digits.parse().ok()?;
+    // `<<`/`>>` are octave counts: an octave is unconditionally 12 semitones.
+    let magnitude = if marks == 2 {
+        count.checked_mul(12)?
+    } else {
+        count
+    };
+    if magnitude > i16::MAX as i32 {
+        return None;
+    }
+    Some(if up { magnitude } else { -magnitude } as i16)
 }
 
 /// Parse a pitch name: a pitch letter, optional `#`/`b` accidentals, and an
@@ -2588,6 +2708,115 @@ G major {
         assert_eq!(
             parse("let f a = arp 1 a\nf 3").unwrap().exprs(),
             parse("arp 1 3").unwrap().exprs()
+        );
+    }
+
+    // -- Transposition (`<N a`, roadmap.md) ------------------------------------
+
+    #[test]
+    fn parses_transposition_heads() {
+        // `<N a`: down N semitones; `>N a`: up N semitones.
+        let mul = parse("<3 1").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[Expr::Transpose(Transpose {
+                semitones: -3,
+                inner: Box::new(note(1, 0)),
+            })]
+        );
+        let mul = parse(">3 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Transpose(t) => {
+                assert_eq!(t.semitones, 3);
+                assert_eq!(*t.inner, note(1, 0));
+            }
+            other => panic!("expected a transposition, got {other:?}"),
+        }
+        // `<<N`/`>>N` are octaves: 12 semitones each.
+        assert_eq!(parse_transpose_count("<<2"), Some(-24));
+        assert_eq!(parse_transpose_count(">>2"), Some(24));
+        let mul = parse("<<2 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Transpose(t) => assert_eq!(t.semitones, -24),
+            other => panic!("expected a transposition, got {other:?}"),
+        }
+        // Multi-digit counts, the identity (`<0`), and the bounds.
+        let mul = parse("<12 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Transpose(t) => assert_eq!(t.semitones, -12),
+            other => panic!("expected a transposition, got {other:?}"),
+        }
+        let mul = parse("<0 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Transpose(t) => assert_eq!(t.semitones, 0),
+            other => panic!("expected a transposition, got {other:?}"),
+        }
+        // The signed result must fit the MIL TRPO count (i16).
+        assert_eq!(parse_transpose_count("<32767"), Some(-32767));
+        assert_eq!(parse_transpose_count(">32767"), Some(32767));
+        assert_eq!(parse_transpose_count("<<2730"), Some(-32760));
+        assert_eq!(parse_transpose_count(">>2730"), Some(32760));
+        assert_eq!(parse_transpose_count("<<2731"), None);
+        assert_eq!(parse_transpose_count("<32768"), None);
+    }
+
+    #[test]
+    fn transpose_wraps_one_expression_like_any_head() {
+        // A transposition eats exactly one following expression: it nests
+        // inside a head, and a head nests inside it.
+        let mul = parse("<2 Chord 0_4_7 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Transpose(t) => {
+                assert_eq!(t.semitones, -2);
+                match &*t.inner {
+                    Expr::Chord(c) => {
+                        assert_eq!(c.spec, vec![0, 4, 7]);
+                        assert_eq!(*c.inner, note(1, 0));
+                    }
+                    other => panic!("expected a chord, got {other:?}"),
+                }
+            }
+            other => panic!("expected a transposition, got {other:?}"),
+        }
+        let mul = parse("Chord 0_4_7 >1 1").unwrap();
+        match &mul.exprs()[0] {
+            Expr::Chord(c) => {
+                assert_eq!(c.spec, vec![0, 4, 7]);
+                assert!(matches!(*c.inner, Expr::Transpose(_)));
+            }
+            other => panic!("expected a chord, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_transposition_heads() {
+        // The count is part of the head word; a misshapen word is a
+        // dedicated error, not an unknown word.
+        let err = parse("<").unwrap_err();
+        assert!(err.contains("transposition"), "{err}");
+        let err = parse("<x 1").unwrap_err();
+        assert!(err.contains("transposition"), "{err}");
+        // The count word must be digits only: no sign (the symbol is the
+        // direction), no accidentals, no repetition suffix.
+        assert!(parse("<-3 1").is_err());
+        assert!(parse("<3b 1").is_err());
+        assert!(parse("<3x 1").is_err());
+        // Mixed or repeated marks, and counts that overflow the TRPO count.
+        assert!(parse("<>3 1").is_err());
+        assert!(parse(">>>3 1").is_err());
+        assert!(parse("<<2731 1").is_err());
+        // The wrapped expression is required, like every head.
+        let err = parse("<3").unwrap_err();
+        assert!(err.contains("expects an expression"), "{err}");
+    }
+
+    #[test]
+    fn transpose_desugars_inside_let_bodies() {
+        // A transposition stored in a function body substitutes like any
+        // other head.
+        assert_eq!(
+            parse("let f a = >2 a\nf 3").unwrap().exprs(),
+            parse(">2 3").unwrap().exprs()
         );
     }
 

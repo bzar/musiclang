@@ -43,6 +43,10 @@ fn emit_statement(out: &mut String, statement: &Statement) {
         Statement::Arp(degree) => {
             let _ = write!(out, "ARP {degree}");
         }
+        // The transposition count is a plain signed decimal (roadmap.md).
+        Statement::Trpo(semitones) => {
+            let _ = write!(out, "TRPO {semitones}");
+        }
     }
 }
 
@@ -84,14 +88,15 @@ fn accidentals(accidental: i8) -> String {
 fn value_text(value: &Value) -> String {
     match value {
         // Scale and Chord are `_`-joined lists of root-relative semitone
-        // offsets; only Tonic is hexadecimal in MIL text (see SPEC.md).
+        // offsets; Tonic is a plain decimal semitone offset above C
+        // (see SPEC.md).
         Value::Scale(scale) => scale.to_spec(),
         Value::Chord(tones) => tones
             .iter()
             .map(|tone| tone.to_string())
             .collect::<Vec<_>>()
             .join("_"),
-        Value::Tonic(tonic) => format!("{tonic:X}"),
+        Value::Tonic(tonic) => tonic.to_string(),
         // Inversion is a signed decimal count (roadmap.md).
         Value::Inversion(inversion) => inversion.to_string(),
         Value::Octave(octave) => octave.to_string(),
@@ -102,6 +107,8 @@ fn value_text(value: &Value) -> String {
         Value::Instrument { bank: 0, program } => program.to_string(),
         Value::Instrument { bank, program } => format!("{bank}/{program}"),
         Value::Track(track) => track.to_string(),
+        // Velocity is a plain unsigned decimal 0–127 (roadmap.md).
+        Value::Velocity(velocity) => velocity.to_string(),
     }
 }
 
@@ -149,6 +156,8 @@ mod tests {
             ]),
             Statement::Sync(vec![0, 1, 2]),
             Statement::Arp(-1),
+            Statement::Trpo(-3),
+            Statement::Push(Stack::Velocity, Value::Velocity(64)),
             Statement::Pop(Stack::Duration),
         ]);
         assert_eq!(
@@ -156,11 +165,13 @@ mod tests {
             "\
 PUSH Scale 0_2_3_5_7_9_10
 PUSH Chord 0_3_7
-PUSH Tonic A
+PUSH Tonic 10
 PUSH Duration 128
 PLAY 0_2b_4# - 7
 SYNC 0 1 2
 ARP -1
+TRPO -3
+PUSH Velocity 64
 POP Duration
 "
         );

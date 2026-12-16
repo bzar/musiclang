@@ -22,6 +22,12 @@
 //!   that note from the current scale, expands it into the current chord,
 //!   and pushes the result with the identity chord; the inner expression
 //!   compiles inside the context, closed by `POP Chord` and `POP Scale`.
+//! - Transposition expressions (`<N a`, `>N a`, `<<N a`, `>>N a`; roadmap.md)
+//!   open a transposition context: `TRPO <semitones>` (the count resolved:
+//!   octaves are 12 semitones, `<`/`<<` are negative) pushes the Tonic and
+//!   Octave stacks shifted from the pitch the current values set; the inner
+//!   expression compiles inside the context, closed by `POP Tonic` and
+//!   `POP Octave`.
 //! - `[ ]` blocks allocate unused tracks, `SYNC` the current track with the
 //!   allocated ones, compile each expression under its own `PUSH Track`/
 //!   `POP Track`, and `SYNC` again (see SPEC.md).
@@ -156,6 +162,18 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
             out.push(Statement::Pop(Stack::Scale));
             out
         }
+        Expr::Transpose(transpose) => {
+            // `<N a` / `>N a` / `<<N a` / `>>N a` (roadmap.md): open the
+            // transposition context — TRPO pushes the Tonic and Octave
+            // stacks shifted by the signed semitone count from the pitch the
+            // current values set — compile the inner expression inside it,
+            // close it (Tonic first: TRPO pushed it last).
+            let mut out = vec![Statement::Trpo(transpose.semitones)];
+            out.extend(compile_expr(&transpose.inner, state));
+            out.push(Statement::Pop(Stack::Tonic));
+            out.push(Statement::Pop(Stack::Octave));
+            out
+        }
         // Invariant (functions-plan.md 1.2): `let` bodies are substituted at
         // parse time, so a parameter reference never reaches the compiler.
         Expr::Ref(name) => unreachable!("unsubstituted `let` parameter reference `{name}`"),
@@ -232,6 +250,7 @@ fn stack_of(push: &Push) -> Stack {
         Push::Inversion(_) => Stack::Inversion,
         Push::Instrument { .. } => Stack::Instrument,
         Push::Track(_) => Stack::Track,
+        Push::Velocity(_) => Stack::Velocity,
     }
 }
 
@@ -248,6 +267,7 @@ fn push_statement(push: &Push) -> Statement {
             program: *program,
         },
         Push::Track(track) => Value::Track(*track),
+        Push::Velocity(velocity) => Value::Velocity(*velocity),
     };
     Statement::Push(stack_of(push), value)
 }
@@ -779,6 +799,129 @@ POP Chord
         );
     }
 
+    // -- Transposition (`<N a`, roadmap.md) ------------------------------------
+
+    #[test]
+    fn golden_transpose_desugars_from_the_roadmap() {
+        // `<N a` -> `TRPO -N a POP Tonic POP Octave` and `>N a` ->
+        // `TRPO N a POP Tonic POP Octave` (roadmap.md).
+        assert_eq!(
+            compile_to_text("<3 1"),
+            "TRPO -3\nPLAY 0\nPOP Tonic\nPOP Octave\n"
+        );
+        assert_eq!(
+            compile_to_text(">3 1"),
+            "TRPO 3\nPLAY 0\nPOP Tonic\nPOP Octave\n"
+        );
+        // `<<N`/`>>N` are octaves: O = 12 * N semitones.
+        assert_eq!(
+            compile_to_text("<<2 1"),
+            "TRPO -24\nPLAY 0\nPOP Tonic\nPOP Octave\n"
+        );
+        assert_eq!(
+            compile_to_text(">>2 1"),
+            "TRPO 24\nPLAY 0\nPOP Tonic\nPOP Octave\n"
+        );
+    }
+
+    #[test]
+    fn transpose_composes_with_pitch_names_and_heads() {
+        // A transposition inside a pitch-name context modulates the pushed
+        // pitch: C4 then 2 semitones down.
+        assert_eq!(
+            compile_to_text("C4 <2 1"),
+            "\
+PUSH Tonic 0
+PUSH Octave 4
+TRPO -2
+PLAY 0
+POP Tonic
+POP Octave
+POP Octave
+POP Tonic
+"
+        );
+        // Multi-digit counts, the identity (`<0`), and nesting like any head.
+        assert_eq!(
+            compile_to_text("<12 1"),
+            "TRPO -12\nPLAY 0\nPOP Tonic\nPOP Octave\n"
+        );
+        assert_eq!(
+            compile_to_text("<0 1"),
+            "TRPO 0\nPLAY 0\nPOP Tonic\nPOP Octave\n"
+        );
+        assert_eq!(
+            compile_to_text("len 1/4 <<1 1"),
+            "PUSH Duration 64\nTRPO -12\nPLAY 0\nPOP Tonic\nPOP Octave\nPOP Duration\n"
+        );
+    }
+
+    #[test]
+    fn transpose_sequences_fold_inside_the_context() {
+        // The wrapped sequence is one expression: the run inside folds into
+        // a single PLAY.
+        assert_eq!(
+            compile_to_text(">2 { 1 3 5 }"),
+            "TRPO 2\nPLAY 0 2 4\nPOP Tonic\nPOP Octave\n"
+        );
+    }
+
+    // -- Velocity (`vel N a`, roadmap.md) --------------------------------------
+
+    #[test]
+    fn golden_vel_desugars_from_the_roadmap() {
+        // `vel N a` -> `PUSH Velocity N a POP Velocity` (roadmap.md).
+        assert_eq!(
+            compile_to_text("vel 64 1"),
+            "PUSH Velocity 64\nPLAY 0\nPOP Velocity\n"
+        );
+        // Both ends of the MIDI range pass through.
+        assert_eq!(
+            compile_to_text("vel 0 1"),
+            "PUSH Velocity 0\nPLAY 0\nPOP Velocity\n"
+        );
+        assert_eq!(
+            compile_to_text("vel 127 1"),
+            "PUSH Velocity 127\nPLAY 0\nPOP Velocity\n"
+        );
+    }
+
+    #[test]
+    fn vel_brackets_the_wrapped_expression_like_any_context() {
+        // The velocity wraps the whole sequence: every PLAY inside sounds
+        // with it.
+        assert_eq!(
+            compile_to_text("vel 50 { 1 2 3 }"),
+            "PUSH Velocity 50\nPLAY 0 1 2\nPOP Velocity\n"
+        );
+        // Velocities nest: the innermost is on top at PLAY.
+        assert_eq!(
+            compile_to_text("vel 50 vel 30 1"),
+            "PUSH Velocity 50\nPUSH Velocity 30\nPLAY 0\nPOP Velocity\nPOP Velocity\n"
+        );
+        // The velocity push sits outside the chord push: chord inside,
+        // velocity outside, so every expanded tone sounds with it.
+        assert_eq!(
+            compile_to_text("vel 50 M 1"),
+            "PUSH Velocity 50\nPUSH Chord 0_4_7\nPLAY 0\nPOP Chord\nPOP Velocity\n"
+        );
+        // And it composes with the other context heads.
+        assert_eq!(
+            compile_to_text("len 1/4 vel 64 1"),
+            "PUSH Duration 64\nPUSH Velocity 64\nPLAY 0\nPOP Velocity\nPOP Duration\n"
+        );
+    }
+
+    #[test]
+    fn vel_rejects_out_of_range_and_malformed_velocities() {
+        // The velocity is an unsigned integer 0–127 (roadmap.md).
+        assert!(parse_with_prelude("vel 128 1").is_err());
+        assert!(parse_with_prelude("vel -1 1").is_err());
+        assert!(parse_with_prelude("vel x 1").is_err());
+        assert!(parse_with_prelude("vel").is_err());
+        assert!(parse_with_prelude("vel 1 2").is_ok()); // `2` is a sibling, not a second argument
+    }
+
     // -- Compilation rules --------------------------------------------------
 
     #[test]
@@ -1249,6 +1392,13 @@ SYNC 0 1 2
                         pushes[Stack::Scale as usize] += 1;
                         pushes[Stack::Chord as usize] += 1;
                     }
+                    // TRPO opens the transposition context: it pushes the
+                    // new Tonic and Octave (closed by the compiled
+                    // `POP Tonic` and `POP Octave`).
+                    Statement::Trpo(_) => {
+                        pushes[Stack::Tonic as usize] += 1;
+                        pushes[Stack::Octave as usize] += 1;
+                    }
                 }
             }
             assert_eq!(pushes, pops, "unbalanced PUSH/POP in {mul_text:?}");
@@ -1298,6 +1448,21 @@ SYNC 0 1 2
             "C4 M9 arp 1 { 1 2 3 4 5 }",
             "dorian arp 1 1",
             "M9 arp 2 M arp 1 1",
+            // Transposition (roadmap.md).
+            "<3 1",
+            ">3 1",
+            "<<2 1",
+            ">>2 1",
+            "<0 1",
+            "C4 >2 { 1 2 3 }",
+            ">>1 <2 1",
+            "dorian <3 { 1 3 5 }",
+            // Velocity (roadmap.md).
+            "vel 64 1",
+            "vel 0 1",
+            "vel 127 { 1 2 3 }",
+            "vel 50 vel 30 1",
+            "len 1/4 vel 64 M 1",
         ] {
             assert_balanced(text);
         }

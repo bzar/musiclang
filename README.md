@@ -82,6 +82,13 @@ usage error.
   the MIL renders, a positive N moves the chord's lowest tone up an octave
   N times (a negative N moves the highest tone down instead), so
   `M inv 1 1` plays the major triad in first inversion.
+- Transposition: `<N <expr>` / `>N <expr>` shift the wrapped expression
+  down/up N semitones and `<<N` / `>>N` N octaves (12 semitones each) — a
+  modulation without rewriting the notes. It compiles to the MIL `TRPO`
+  statement, which re-splits the pitch the Tonic and Octave stacks set.
+- Velocity: `vel N <expr>` pushes N (an unsigned integer 0–127) onto the
+  Velocity stack; the MIL renderer sounds every played note inside with
+  that note-on velocity. The default is 100.
 - Context expressions push stack values around the following expression:
   the general `Scale <spec> <expr>` primitive (a `_`-joined list of
   root-relative semitone offsets, chord-like notation), scale names
@@ -98,17 +105,19 @@ usage error.
   whole chord/scale vocabulary: 54 chords, 31 scales, and the degree
   shorthands — the base language itself has no scale or chord tables.
 
-**MIL** is a flat statement list executed against nine value stacks (Scale,
-Chord, Inversion, Tonic, Octave, Duration, Tempo, Instrument, Track) with
-defaults per SPEC.md:
+**MIL** is a flat statement list executed against ten value stacks (Scale,
+Chord, Inversion, Tonic, Octave, Duration, Tempo, Instrument, Track,
+Velocity) with defaults per SPEC.md:
 
 ```
 PUSH Scale 0_2_4_5_7_9_11  PUSH Tonic 5   set a stack value (scales are `_`-joined semitone offsets)
 PUSH Chord 0_3_7            set the chord stack (semitone offsets; expands every played note)
 PUSH Inversion 1            re-voice the chord (lowest tone up an octave per count)
+PUSH Velocity 64            set the note-on velocity of played notes (0–127, default 100)
 POP Duration                pop a stack (defaults are never popped)
 PLAY 0/4 0_2b_4 - 7        play notes/pauses; a note can carry its own /duration
 SYNC 0 1 2                 sync track positions to their maximum
+TRPO 2                     transpose: push Tonic/Octave re-split 2 semitones from the current pitch
 ```
 
 ## Examples
@@ -135,8 +144,8 @@ mlc examples/twinkle.mul -o twinkle.mid
 channels are bound to instruments by the renderer's channel pool — channel
 10 (index 9) is reserved for percussion (a bank-128 instrument), and every
 melodic instrument gets a pool channel, so no melodic note ever lands on
-the drum channel. Notes are fixed-velocity (100) and the tempo comes from
-the Tempo stack (default 100 BPM).
+the drum channel. Notes sound at the Velocity stack's note-on velocity
+(default 100) and the tempo comes from the Tempo stack (default 100 BPM).
 
 To extract a soundfont's instruments as MUL `let` definitions and use them
 in a song (MUL files share one `let` scope, so the extraction is just a

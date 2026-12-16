@@ -53,9 +53,10 @@ impl Mul {
 /// - **Literals** ([`Expr::Literal`]): notes, chords, and pauses — the leaves.
 /// - **Sequences** ([`Expr::Sequence`]): `{ ... }`, a run of expressions.
 /// - **Parallels** ([`Expr::Concurrent`]): `[ ... ]`, concurrent tracks.
-/// - **Functions** ([`Expr::Chord`], [`Expr::Context`], [`Expr::Arp`]): a head
-///   wrapping a following expression (chord expansion, stack pushes, or an
-///   arpeggio context).
+/// - **Functions** ([`Expr::Chord`], [`Expr::Context`], [`Expr::Arp`],
+///   [`Expr::Transpose`]): a head
+///   wrapping a following expression (chord expansion, stack pushes, an
+///   arpeggio context, or a transposition).
 /// - **Parameter references** ([`Expr::Ref`]): `let`-sugar, substituted away
 ///   at parse time; never reaches the compiler.
 ///
@@ -85,6 +86,11 @@ pub enum Expr {
     /// chord and opens an arpeggio context around the inner expression;
     /// compiles to `ARP <degree> <inner> POP Chord POP Scale`.
     Arp(Arp),
+    /// `<N a`, `>N a`, `<<N a` or `>>N a`: a transposition head (roadmap.md).
+    /// Shifts the pitch the current Tonic and Octave values set by a signed
+    /// semitone count around the inner expression; compiles to
+    /// `TRPO <semitones> <inner> POP Tonic POP Octave`.
+    Transpose(Transpose),
     /// A reference to a `let` parameter — **transient sugar** (Step 1 of
     /// `functions-plan.md`): it exists only inside unapplied function bodies,
     /// between parsing and parse-time substitution, and must never reach the
@@ -128,6 +134,24 @@ pub struct Arp {
     /// `arp 1` becomes `ARP 0`.
     pub degree: i16,
     /// The wrapped expression, played in the derived chord scale.
+    pub inner: Box<Expr>,
+}
+
+/// A transposition expression: `<N a`, `>N a`, `<<N a` or `>>N a`
+/// (roadmap.md).
+///
+/// The compiler emits the MIL `TRPO` statement around the inner
+/// expression: it re-splits the pitch the current Tonic and Octave values
+/// set — `Octave * 12 + Tonic` — plus `semitones` into a new octave and
+/// tonic and pushes both, so the wrapped notes play transposed. The
+/// compilation closes the context with `POP Tonic` and `POP Octave`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transpose {
+    /// Signed semitone count: `<N` is `-N`, `>N` is `N`, `<<N` is
+    /// `-12 * N` and `>>N` is `12 * N` (an octave is unconditionally 12
+    /// semitones).
+    pub semitones: i16,
+    /// The wrapped expression, played transposed.
     pub inner: Box<Expr>,
 }
 
@@ -175,6 +199,10 @@ pub enum Push {
     },
     /// An explicit track number.
     Track(u8),
+    /// `vel N ...` — a note velocity (roadmap.md): an unsigned integer
+    /// 0–127 pushed to the Velocity stack around the wrapped expression;
+    /// the MIDI renderer sounds every played note inside with it.
+    Velocity(u8),
 }
 
 /// A literal note value: the leaves of the expression tree.

@@ -391,6 +391,130 @@ POP Tonic
     );
 }
 
+// -- Transposing (roadmap.md) ---------------------------------------------------
+
+#[test]
+fn transposition_compiles_end_to_end() {
+    // `<N a` -> `TRPO -N a POP Tonic POP Octave`, `>N a` -> `TRPO N a POP
+    // Tonic POP Octave` (roadmap.md); `<<N`/`>>N` are octaves (12 * N).
+    let mil = run(&["--to-mil"], b"<3 1\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+TRPO -3
+PLAY 0
+POP Tonic
+POP Octave
+"
+    );
+    let mil = run(&["--to-mil"], b">>2 1\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+TRPO 24
+PLAY 0
+POP Tonic
+POP Octave
+"
+    );
+    // A transposition inside a pitch-name context modulates the pushed
+    // pitch, and the sequence inside folds as usual.
+    let mil = run(&["--to-mil"], b"C4 <2 { 1 2 3 }\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Tonic 0
+PUSH Octave 4
+TRPO -2
+PLAY 0 1 2
+POP Tonic
+POP Octave
+POP Octave
+POP Tonic
+"
+    );
+    // And it survives the MIDI path, all four forms plus the identity.
+    let midi = run(&["-o", "-"], b"{ C4 <3 1 >3 1 <<1 2 >>1 2 <0 -1 }\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    // The MIL statement round-trips through `--from-mil`.
+    let midi = run(&["--from-mil"], b"TRPO 5\nPLAY 0\nPOP Tonic\nPOP Octave\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    // A misshapen transposition head is a dedicated error.
+    let bad = run(&["--to-mil"], b"< 1\n");
+    assert!(!bad.success);
+    assert!(
+        bad.stderr.contains("transposition"),
+        "stderr: {}",
+        bad.stderr
+    );
+}
+
+// -- Velocity (roadmap.md) ------------------------------------------------------
+
+#[test]
+fn velocity_compiles_end_to_end() {
+    // `vel N a` -> `PUSH Velocity N a POP Velocity` (roadmap.md).
+    let mil = run(&["--to-mil"], b"vel 64 1\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Velocity 64
+PLAY 0
+POP Velocity
+"
+    );
+    // Velocities compose with the other heads like any context: C4 wraps
+    // the velocity, which wraps the chord around the note.
+    let mil = run(&["--to-mil"], b"C4 vel 50 M 1\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Tonic 0
+PUSH Octave 4
+PUSH Velocity 50
+PUSH Chord 0_4_7
+PLAY 0
+POP Chord
+POP Velocity
+POP Octave
+POP Tonic
+"
+    );
+    // And it survives the MIDI path: both ends of the range and nested
+    // velocities, plus the MIL statement through `--from-mil`.
+    let midi = run(&["-o", "-"], b"{ vel 127 1 vel 0 2 vel 50 { 3 - 4 } }\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    let midi = run(&["--from-mil"], b"PUSH Velocity 50\nPLAY 0\nPOP Velocity\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    // Above the MIDI maximum is a dedicated error.
+    let bad = run(&["--to-mil"], b"vel 128 1\n");
+    assert!(!bad.success);
+    assert!(bad.stderr.contains("velocity"), "stderr: {}", bad.stderr);
+    let bad = run(&["--from-mil"], b"PUSH Velocity 128\n");
+    assert!(!bad.success);
+}
+
+#[test]
+fn tonic_is_decimal_in_mil() {
+    // Tonic values are plain decimal semitone offsets above C now: 10 is A,
+    // 11 is B (the hexadecimal notation is gone), and both round-trip.
+    let midi = run(&["--from-mil"], b"PUSH Tonic 10\nPUSH Tonic 11\nPLAY 0\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
+    // Hex letters are no longer tonic values.
+    let bad = run(&["--from-mil"], b"PUSH Tonic A\n");
+    assert!(!bad.success);
+}
+
 // -- Soundfont extraction (roadmap.md) ------------------------------------------
 
 /// The soundfont test fixture: Super Small 'Font by NitroShoe (CC BY 4.0),

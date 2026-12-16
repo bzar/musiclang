@@ -16,7 +16,7 @@ The value stacks and their defaults are:
 - Inversion = 0
   - A signed count of chord inversions applied when the Chord stack is rendered to MIDI: a positive N moves the chord's lowest tone up an octave N times, a negative N moves the highest tone down an octave N times instead
 - Tonic = 0
-  - Hexadecimal representation for C
+  - Semitone offset above C, a plain decimal (0 is C, 5 is F, 10 is A, 11 is B)
 - Octave = 4
   - Middle octave
 - Duration = 64
@@ -24,14 +24,18 @@ The value stacks and their defaults are:
 - Tempo = 100
 - Instrument = 0
 - Track = 0
+- Velocity = 100
+  - Note-on velocity as an unsigned integer 0–127: the Velocity stack top sets the velocity of played notes
 
 In addition each Track has a current position.
 
 The `PUSH <stack> <value>` and `POP <stack>` statement push/pop values to/from each stack.
 
-The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specified track, each note expanded into the chord on top of the Chord stack, re-voiced by the Inversion stack top. A note event may carry its own duration as a `/`-suffix shorthand (`0/4`, `0_2_4/2`, `2/8.`), which overrides the Duration stack for that event; see "Note durations" in the MUL format. See "Note notation" for specifics.
+The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specified track, each note expanded into the chord on top of the Chord stack, re-voiced by the Inversion stack top, and sounded with the velocity indicated by the Velocity stack top. A note event may carry its own duration as a `/`-suffix shorthand (`0/4`, `0_2_4/2`, `2/8.`), which overrides the Duration stack for that event; see "Note durations" in the MUL format. See "Note notation" for specifics.
 
 The `ARP <n>` statement opens a chord scale (see "Chord scales" in the MUL format): it picks the nth note (a 0-based scale index, wrapping like note degrees) from the top Scale, expands it into the chord on top of the Chord stack, and pushes those notes as a new Scale — degree 1 of the new scale is the picked note — then pushes the identity chord, so the notes played around it sound as bare scale notes. Close the context with `POP Chord` and `POP Scale`.
+
+The `TRPO <n>` statement transposes (see "Transposing" in the MUL format): it pushes the Tonic and Octave stacks shifted by n semitones (a signed decimal) from the pitch the current values set — the pitch `Octave * 12 + Tonic` plus `n`, re-split into a new octave (floor division by 12, clamped to the unsigned range) and tonic (the remainder, 0–11). Close the context with `POP Tonic` and `POP Octave`.
 
 Track positions can be synced with `SYNC <target 1> <target 2> [target 3] [target 4] ...`. The maximum position of the target tracks is assigned to each of them.
 
@@ -257,6 +261,23 @@ POP Tonic
 
 `ARP 0` picks degree 1 (the tonic, 0-based index 0), expands it into the M9 chord — C4, E4, G4, B4, D5 — and pushes `0_4_7_11_14` as the new Scale; the wrapped `1 2 3 4 5` walks that scale and plays exactly those notes. Like every head, `arp` takes exactly one expression as its argument; the degree word is a plain signed integer (no accidentals), and the keyword is case-sensitive, like `Scale`, `Chord` and `inv`.
 
+### Transposing
+
+A transposition head shifts the pitch a context sets — the Tonic and Octave — by a signed number of semitones, so a phrase can be modulated without rewriting its notes. `<N <expr>` transposes down N semitones and `>N <expr>` transposes up; the octave forms `<<N <expr>` and `>>N <expr>` transpose down/up N octaves (an octave is unconditionally 12 semitones). N is a plain (unsigned) count — the symbol is the direction, no sign is allowed — and the count is part of the head word:
+
+```MUL
+>2 { 1 3 5 }
+```
+
+```MIL
+TRPO 2
+PLAY 0 2 4
+POP Tonic
+POP Octave
+```
+
+`TRPO` pushes the re-split pitch onto both stacks: the Tonic and Octave values set the pitch `Octave * 12 + Tonic`; adding the count and re-splitting gives the new octave (floor division by 12, clamped to the unsigned range) and the new tonic (the remainder, 0–11), so the wrapped notes play transposed while the rest of the context is untouched. A transposition composes with the pitch-name contexts: `C4 <2 1` modulates the pushed C4 down 2 semitones (playing A3). Like every head, a transposition takes exactly one expression as its argument, and the head forms are exact (`<N`, `>N`, `<<N`, `>>N` — nothing else).
+
 ### Instruments
 
 The primitive `Instrument N <expr>` pushes a General MIDI instrument onto the Instrument stack around the wrapped expression: the notes inside sound with that instrument. `N` is an unsigned decimal program number — MIDI programs run 0–127, and larger values clamp to the GM range when the MIL is rendered. The `bank/program` form `Instrument B/N <expr>` selects a SoundFont bank as well: B is an unsigned decimal bank number up to 16383 (the SoundFont 14-bit maximum; larger values are a parse error), and the plain `Instrument N` form is bank 0. Bank 128 is the GM/SF2 percussion bank: the MIL renderer routes a bank-128 instrument to the drum channel (GM channel 10) via its channel pool, where no melodic instrument ever lands:
@@ -272,6 +293,22 @@ POP Instrument
 ```
 
 The keyword is case-sensitive, like `Scale`, `Chord` and `inv`. `mlc --from-soundfont` generates one `let` definition per soundfont preset over this primitive — `let MellowGrandPiano a = Instrument 0 a`, or `let Drumset a = Instrument 128/0 a` for a preset in a non-zero bank — so a song can name the soundfont's instruments instead of raw program numbers.
+
+### Velocity
+
+A velocity head `vel N <expr>` pushes N onto the Velocity stack around the wrapped expression: when the MIL is rendered to MIDI, every played note inside sounds with that note velocity. N is an unsigned integer 0–127, the MIDI velocity range (larger values are a parse error); the stack's default is 100, the velocity notes sound with when no `vel` is in effect.
+
+```MUL
+vel 64 { 1 3 5 }
+```
+
+```MIL
+PUSH Velocity 64
+PLAY 0 2 4
+POP Velocity
+```
+
+Velocities nest like any stack: the innermost push is on top for the notes it wraps. Like every head, `vel` takes exactly one expression as its argument, and the keyword is case-sensitive, like `inv`, `arp` and `len`.
 
 ### `let` definitions
 

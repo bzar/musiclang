@@ -49,10 +49,17 @@
 //!   picked note). It also pushes the identity chord, so the wrapped notes
 //!   play as bare scale notes instead of expanding into the source chord
 //!   again; `POP Chord` and `POP Scale` restore the context.
+//! - Transposition (roadmap.md): `TRPO N` pushes the Tonic and Octave
+//!   stacks shifted by N semitones from the pitch the current values set
+//!   (`Octave * 12 + Tonic`), re-split into a new octave (floor division
+//!   by 12, clamped to the u8 range) and tonic (the remainder, 0–11);
+//!   `POP Tonic` and `POP Octave` restore the context.
 //! - Note durations: each event lasts the Duration stack top, unless it
 //!   carries its own `/<den>[.]` shorthand (roadmap.md), which overrides
 //!   the stack for that event (a dotted note is base + base/2).
-//! - Fixed note-on velocity ([`VELOCITY`]); note-off uses velocity 0.
+//! - Note-on velocity comes from the Velocity stack top (roadmap.md), an
+//!   unsigned integer 0–127; the default 100 is the fixed velocity used
+//!   before the stack existed. Note-off uses velocity 0.
 //! - The default tempo is emitted as a set-tempo meta event at tick 0 on
 //!   track 0; tempo changes are emitted globally at the current position.
 //!   A `PUSH`/`POP Instrument` with no following `PLAY` emits nothing: the
@@ -73,10 +80,7 @@
 
 use wmidi::{Channel, ControlFunction, MidiMessage, Note, ProgramNumber, U7, Velocity};
 
-use crate::mil::{Mil, PlayEvent, Scale, Stack, Statement, Value};
-
-/// Fixed note-on velocity for all notes.
-const VELOCITY: u8 = 100;
+use crate::mil::{MAX_VELOCITY, Mil, PlayEvent, Scale, Stack, Statement, Value};
 
 /// Ticks per quarter note: 1 duration unit (256th note) = 1 tick.
 const TICKS_PER_QUARTER: u16 = 64;
@@ -277,6 +281,7 @@ impl State {
             Statement::Play(events) => self.play(events),
             Statement::Sync(tracks) => self.sync(tracks),
             Statement::Arp(degree) => self.arp(*degree),
+            Statement::Trpo(semitones) => self.trpo(*semitones),
         }
     }
 
@@ -306,6 +311,9 @@ impl State {
         let tonic = self.top_tonic();
         let octave = self.top_octave();
         let stack_duration = u32::from(self.top_duration());
+        // The Velocity stack top sets the velocity of the played notes
+        // (roadmap.md); note-off always uses velocity 0.
+        let velocity = velocity_value(self.top_velocity());
         let track = self.current_track;
         // The channel binder runs at PLAY (see the module docs): the track
         // binds the channel its top instrument renders on, emitting the
@@ -332,7 +340,7 @@ impl State {
                             let midi = note_value(root + i32::from(tone) + 12);
                             self.tracks[track].push(Event::Message {
                                 tick,
-                                message: MidiMessage::NoteOn(chan, midi, velocity_value()),
+                                message: MidiMessage::NoteOn(chan, midi, velocity),
                             });
                             self.tracks[track].push(Event::Message {
                                 tick: tick + duration,
@@ -493,6 +501,25 @@ impl State {
         self.after_stack_change();
     }
 
+    /// `TRPO <semitones>` (roadmap.md): transpose the pitch the current
+    /// Tonic and Octave values set by a signed semitone count. The pitch is
+    /// `Octave * 12 + Tonic`; adding the count and re-splitting gives the
+    /// new octave (floor division by 12, clamped to the u8 range like every
+    /// other rendered value) and the new tonic (the remainder, 0–11), each
+    /// pushed onto its stack. The compiled MUL transposition heads close the
+    /// context with `POP Tonic` and `POP Octave`.
+    fn trpo(&mut self, semitones: i16) {
+        let pitch =
+            i32::from(self.top_octave()) * 12 + i32::from(self.top_tonic()) + i32::from(semitones);
+        let octave = pitch.div_euclid(12).clamp(0, u8::MAX as i32) as u8;
+        let tonic = pitch.rem_euclid(12) as u8;
+        // Octave first, Tonic last: the compiled form pops Tonic, then
+        // Octave (last pushed is popped first).
+        self.stacks[Stack::Octave as usize].push(Value::Octave(octave));
+        self.stacks[Stack::Tonic as usize].push(Value::Tonic(tonic));
+        self.after_stack_change();
+    }
+
     /// Sync the listed tracks to the maximum of their current positions.
     fn sync(&mut self, tracks: &[u8]) {
         for &track in tracks {
@@ -577,6 +604,12 @@ impl State {
             .expect("Track stack holds Track values")
     }
 
+    fn top_velocity(&self) -> u8 {
+        self.top(Stack::Velocity)
+            .as_velocity()
+            .expect("Velocity stack holds Velocity values")
+    }
+
     fn into_midi(mut self) -> Midi {
         for track in &mut self.tracks {
             // Stable sort: events at the same tick keep emission order (e.g.
@@ -628,8 +661,11 @@ fn program_value(instrument: u8) -> ProgramNumber {
     U7::try_from(instrument.min(127)).expect("at most 127 fits in 7 bits")
 }
 
-fn velocity_value() -> Velocity {
-    U7::try_from(VELOCITY).expect("velocity fits in 7 bits")
+/// The note-on velocity (roadmap.md): the MIL parser rejects values above
+/// [`MAX_VELOCITY`], so the clamp only guards hand-built `Value`s; every
+/// velocity fits 7 bits.
+fn velocity_value(velocity: u8) -> Velocity {
+    U7::try_from(velocity.min(MAX_VELOCITY)).expect("velocity fits in 7 bits")
 }
 
 fn zero_velocity() -> Velocity {
@@ -653,7 +689,15 @@ mod tests {
     fn on(channel: Channel, tick: u32, n: u8) -> Event {
         Event::Message {
             tick,
-            message: MidiMessage::NoteOn(channel, note(n), velocity_value()),
+            message: MidiMessage::NoteOn(channel, note(n), velocity_value(100)),
+        }
+    }
+
+    /// A note-on with an explicit velocity (the Velocity stack, roadmap.md).
+    fn on_vel(channel: Channel, tick: u32, n: u8, velocity: u8) -> Event {
+        Event::Message {
+            tick,
+            message: MidiMessage::NoteOn(channel, note(n), velocity_value(velocity)),
         }
     }
 
@@ -1130,6 +1174,87 @@ mod tests {
                 // Two octaves (24 semitones) above C4.
                 on(Channel::Ch1, 0, 84),
                 off(Channel::Ch1, 64, 84),
+            ]
+        );
+    }
+
+    // -- Velocity (roadmap.md) --------------------------------------------------
+
+    #[test]
+    fn velocity_stack_sets_the_note_on_velocity() {
+        // The top of the Velocity stack sets the velocity of played notes
+        // (roadmap.md): a PUSH Velocity 50 renders note-ons at 50 ...
+        let midi = compile(&parse("PUSH Velocity 50\nPLAY 0\nPOP Velocity\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on_vel(Channel::Ch1, 0, 60, 50),
+                off(Channel::Ch1, 64, 60),
+            ]
+        );
+        // ... and after the POP the default 100 is back (note-off keeps
+        // velocity 0 in both cases).
+        let midi = compile(&parse("PUSH Velocity 50\nPLAY 0\nPOP Velocity\nPLAY 0\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on_vel(Channel::Ch1, 0, 60, 50),
+                off(Channel::Ch1, 64, 60),
+                on(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 128, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn velocity_applies_to_every_note_and_tone_of_a_play() {
+        // The velocity is read per PLAY: every note of a run and every
+        // expanded chord tone sounds with the current Velocity top.
+        let midi = compile(
+            &parse("PUSH Chord 0_4\nPUSH Velocity 127\nPLAY 0 2\nPOP Velocity\nPOP Chord\n")
+                .unwrap(),
+        );
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on_vel(Channel::Ch1, 0, 60, 127),
+                on_vel(Channel::Ch1, 0, 64, 127),
+                off(Channel::Ch1, 64, 60),
+                off(Channel::Ch1, 64, 64),
+                on_vel(Channel::Ch1, 64, 64, 127),
+                on_vel(Channel::Ch1, 64, 68, 127),
+                off(Channel::Ch1, 128, 64),
+                off(Channel::Ch1, 128, 68),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_velocities_take_the_innermost_top() {
+        // Like every stack, the innermost push is on top at PLAY; the
+        // outer velocity is back after the inner POP.
+        let midi = compile(
+            &parse(
+                "PUSH Velocity 30\n\
+                 PUSH Velocity 90\n\
+                 PLAY 0\n\
+                 POP Velocity\n\
+                 PLAY 0\n\
+                 POP Velocity\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on_vel(Channel::Ch1, 0, 60, 90),
+                off(Channel::Ch1, 64, 60),
+                on_vel(Channel::Ch1, 64, 60, 30),
+                off(Channel::Ch1, 128, 60),
             ]
         );
     }
@@ -1699,6 +1824,74 @@ mod tests {
                 off(Channel::Ch1, 64, 60),
                 on(Channel::Ch1, 64, 72), // C5: the one-note scale wraps
                 off(Channel::Ch1, 128, 72),
+            ]
+        );
+    }
+
+    // -- Transposition (roadmap.md) ---------------------------------------------
+
+    #[test]
+    fn trpo_shifts_the_pitch_the_stack_values_set() {
+        // C4 transposed up 5 semitones is F4: TRPO 5 in the default context
+        // (Octave 4, Tonic 0) re-splits 4 * 12 + 0 + 5 = 53 into Octave 4,
+        // Tonic 5 — the same pitch as pushing Tonic 5 directly.
+        let midi = compile(&parse("TRPO 5\nPLAY 0\nPOP Tonic\nPOP Octave\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 65), // F4
+                off(Channel::Ch1, 64, 65),
+            ]
+        );
+    }
+
+    #[test]
+    fn trpo_crosses_the_octave_boundary_downwards() {
+        // C4 transposed down 5 semitones is G3: 48 - 5 = 43 re-splits into
+        // Octave 3, Tonic 7 (floor division keeps the tonic in 0–11).
+        let midi = compile(&parse("TRPO -5\nPLAY 0\nPOP Tonic\nPOP Octave\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 55), // G3
+                off(Channel::Ch1, 64, 55),
+            ]
+        );
+    }
+
+    #[test]
+    fn trpo_does_not_leak_past_the_pops() {
+        // After the pops the original pitch is back: the second note plays
+        // plain C4 again. TRPO 12 is one octave up.
+        let midi = compile(&parse("TRPO 12\nPLAY 0\nPOP Tonic\nPOP Octave\nPLAY 0\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 72), // C5
+                off(Channel::Ch1, 64, 72),
+                on(Channel::Ch1, 64, 60), // C4 again
+                off(Channel::Ch1, 128, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn trpo_clamps_the_octave_to_the_u8_range() {
+        // A transpose below the lowest octave clamps the re-split octave to
+        // 0 (the tonic stays the remainder, 0–11) — like every other
+        // rendered value: no panic, no wrap. 0 * 12 + 0 - 5 = -5 gives
+        // Octave 0, Tonic 7.
+        let midi =
+            compile(&parse("PUSH Octave 0\nTRPO -5\nPLAY 0\nPOP Tonic\nPOP Octave\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 19),
+                off(Channel::Ch1, 64, 19),
             ]
         );
     }

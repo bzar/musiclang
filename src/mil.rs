@@ -11,7 +11,11 @@ pub mod parser;
 /// MIL instrument numbers reject larger banks.
 pub const MAX_BANK: u16 = 16383;
 
-/// The nine MIL value stacks. Each has a default bottom value that is never
+/// The MIDI velocity maximum: the Velocity stack takes unsigned integers
+/// 0–127 (roadmap.md). Both MUL and MIL velocity values reject larger ones.
+pub const MAX_VELOCITY: u8 = 127;
+
+/// The ten MIL value stacks. Each has a default bottom value that is never
 /// popped (see SPEC.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stack {
@@ -24,11 +28,12 @@ pub enum Stack {
     Tempo,
     Instrument,
     Track,
+    Velocity,
 }
 
 impl Stack {
     /// All stacks in declaration order; supports `Stack as usize` indexing.
-    pub const ALL: [Stack; 9] = [
+    pub const ALL: [Stack; 10] = [
         Stack::Scale,
         Stack::Chord,
         Stack::Inversion,
@@ -38,6 +43,7 @@ impl Stack {
         Stack::Tempo,
         Stack::Instrument,
         Stack::Track,
+        Stack::Velocity,
     ];
 
     /// Stack name as it appears in MIL text.
@@ -52,6 +58,7 @@ impl Stack {
             Stack::Tempo => "Tempo",
             Stack::Instrument => "Instrument",
             Stack::Track => "Track",
+            Stack::Velocity => "Velocity",
         }
     }
 
@@ -70,6 +77,7 @@ impl Stack {
                 program: 0,
             },
             Stack::Track => Value::Track(0),
+            Stack::Velocity => Value::Velocity(100),
         }
     }
 }
@@ -202,7 +210,7 @@ pub enum Value {
     /// counts move the highest tone an octave down). The default 0 leaves
     /// the chord as pushed.
     Inversion(i16),
-    /// Tonic in semitones (hexadecimal in MIL text).
+    /// Tonic in semitones above C (decimal in MIL text; 0 is C, 5 is F).
     Tonic(u8),
     /// Octave number (decimal in MIL text; 4 = middle octave).
     Octave(u8),
@@ -221,6 +229,11 @@ pub enum Value {
     },
     /// Track number played next (decimal in MIL text).
     Track(u8),
+    /// Note-on velocity of played notes (roadmap.md): an unsigned integer
+    /// 0–127 in MIL text. The top of the stack sets the velocity every
+    /// note of a `PLAY` sounds with; the default 100 is what the MIDI
+    /// renderer used before the stack existed.
+    Velocity(u8),
 }
 
 impl Value {
@@ -284,6 +297,13 @@ impl Value {
     pub fn as_track(&self) -> Option<u8> {
         match self {
             Value::Track(track) => Some(*track),
+            _ => None,
+        }
+    }
+
+    pub fn as_velocity(&self) -> Option<u8> {
+        match self {
+            Value::Velocity(velocity) => Some(*velocity),
             _ => None,
         }
     }
@@ -390,6 +410,13 @@ pub enum Statement {
     /// instead of expanding into the source chord again. Undo with
     /// `POP Chord` and `POP Scale`.
     Arp(i16),
+    /// Transpose (roadmap.md): push the Tonic and Octave stacks shifted by
+    /// `semitones` from the pitch the current values set. The pitch is
+    /// `Octave * 12 + Tonic`; adding `semitones` and re-splitting gives the
+    /// new octave (floor division by 12, clamped to the u8 range like every
+    /// other rendered value) and the new tonic (the remainder, 0–11). Undo
+    /// with `POP Tonic` and `POP Octave`.
+    Trpo(i16),
 }
 
 /// A complete MIL program.
@@ -436,6 +463,7 @@ mod tests {
             }
         );
         assert_eq!(Stack::Track.default_value(), Value::Track(0));
+        assert_eq!(Stack::Velocity.default_value(), Value::Velocity(100));
     }
 
     #[test]
@@ -450,6 +478,7 @@ mod tests {
             Stack::Tempo,
             Stack::Instrument,
             Stack::Track,
+            Stack::Velocity,
         ]
         .map(Stack::name);
         assert_eq!(
@@ -463,7 +492,8 @@ mod tests {
                 "Duration",
                 "Tempo",
                 "Instrument",
-                "Track"
+                "Track",
+                "Velocity"
             ]
         );
     }

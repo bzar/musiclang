@@ -6,10 +6,10 @@
 //! program    := statement*
 //! statement  := "PUSH" ws stack value | "POP" ws stack
 //!             | "PLAY" ws play_event+ | "SYNC" ws track+
-//!             | "ARP" ws degree
+//!             | "ARP" ws degree | "TRPO" ws degree
 //! value      := Scale: tone ("_" tone)* | Chord: tone ("_" tone)*
-//!             | Tonic: hexnumber | Inversion: ["-"] decimal
-//!             | Instrument: decimal ["/" decimal]
+//!             | Tonic: decimal | Inversion: ["-"] decimal
+//!             | Instrument: decimal ["/" decimal] | Velocity: decimal
 //!             | other stacks: decimal
 //! play_event := pause | note ("_" note)* [duration]
 //! pause      := "-" not followed by a digit
@@ -19,18 +19,23 @@
 //! degree     := ["-"] decimal
 //! ```
 //!
-//! Tonic values are hexadecimal in MIL text (see SPEC.md); the other stacks
-//! take decimal values, except Scale and Chord, which take `_`-joined lists
+//! Tonic values are plain decimal semitone offsets above C (see SPEC.md);
+//! the other stacks take decimal values, except Scale and Chord, which
+//! take `_`-joined lists
 //! of root-relative semitone offsets (signed decimals: `0` is the root,
 //! `0_4_7` a major triad, `0_2_4_5_7_9_11` the major scale). The Instrument
 //! stack takes a program number or a `bank/program` pair (`128/0`, the GM
-//! drum kit); the plain form is bank 0. Note degrees
+//! drum kit); the plain form is bank 0. The Velocity stack takes an unsigned
+//! decimal in the MIDI range 0–127. Note degrees
 //! are signed scale indices: `0` is the tonic, and negative indices pick
 //! notes from the preceding octaves (`-1` is the note before the tonic).
 //! Scale offsets may span more than one octave (roadmap.md). `ARP <degree>`
 //! is the chord-scale statement (roadmap.md): it picks the `degree`th scale
 //! note (the same 0-based signed index as a note), expands it into the top
 //! chord, and pushes the result as a Scale plus the identity chord.
+//! `TRPO <semitones>` is the transposition statement (roadmap.md): it
+//! pushes the Tonic and Octave stacks shifted by a signed semitone count
+//! from the pitch the current values set.
 //!
 //! A note event may carry its own duration as a `/`-suffix shorthand —
 //! `/4` (quarter), `/8.` (dotted eighth; roadmap.md) — which overrides the
@@ -48,7 +53,9 @@ use nom::{
     sequence::{preceded, terminated},
 };
 
-use super::{MAX_BANK, Mil, Note, NoteDuration, PlayEvent, Scale, Stack, Statement, Value};
+use super::{
+    MAX_BANK, MAX_VELOCITY, Mil, Note, NoteDuration, PlayEvent, Scale, Stack, Statement, Value,
+};
 
 /// Parse MIL text into a [`Mil`] program.
 pub fn parse(text: &str) -> Result<Mil, String> {
@@ -96,7 +103,7 @@ fn parse_error(text: &str, err: &nom::Err<nom::error::Error<&str>>) -> String {
 }
 
 fn statement(input: &str) -> IResult<&str, Statement> {
-    alt((push, pop, play, sync, arp)).parse(input)
+    alt((push, pop, play, sync, arp, trpo)).parse(input)
 }
 
 fn push(input: &str) -> IResult<&str, Statement> {
@@ -135,15 +142,25 @@ fn sync(input: &str) -> IResult<&str, Statement> {
 /// `degree`th note from the top Scale, expands it into the top chord, and
 /// pushes the result as a Scale plus the identity chord.
 fn arp(input: &str) -> IResult<&str, Statement> {
-    let (input, degree) = preceded(tag("ARP"), preceded(multispace1, arp_degree)).parse(input)?;
+    let (input, degree) = preceded(tag("ARP"), preceded(multispace1, signed_count)).parse(input)?;
     Ok((input, Statement::Arp(degree)))
 }
 
-/// An ARP degree: a 0-based signed scale index — the same index notation as
-/// a note degree (an optional `-`, wrapping into the preceding octaves, and
-/// decimal digits), parsed as an `i16`. No accidentals: the index selects
-/// the scale note as-is.
-fn arp_degree(input: &str) -> IResult<&str, i16> {
+/// `TRPO <semitones>`: the transposition statement (roadmap.md). It pushes
+/// the Tonic and Octave stacks shifted by a signed semitone count from the
+/// pitch the current values set (`Octave * 12 + Tonic`).
+fn trpo(input: &str) -> IResult<&str, Statement> {
+    let (input, semitones) =
+        preceded(tag("TRPO"), preceded(multispace1, signed_count)).parse(input)?;
+    Ok((input, Statement::Trpo(semitones)))
+}
+
+/// A signed decimal count in `i16` range: an optional `-` and decimal
+/// digits. Shared by the ARP degree (a 0-based signed scale index — the
+/// same index notation as a note degree, wrapping into the preceding
+/// octaves) and the TRPO semitone count. No accidentals: the count is a
+/// plain number.
+fn signed_count(input: &str) -> IResult<&str, i16> {
     let (input, negative) = opt(tag("-")).parse(input)?;
     let negative = negative.is_some();
     map_res(decimal, move |text: &str| signed_i16(negative)(text)).parse(input)
@@ -160,12 +177,14 @@ fn stack_name(input: &str) -> IResult<&str, Stack> {
         value(Stack::Tempo, tag("Tempo")),
         value(Stack::Instrument, tag("Instrument")),
         value(Stack::Track, tag("Track")),
+        value(Stack::Velocity, tag("Velocity")),
     ))
     .parse(input)
 }
 
-/// Value parser for a given stack. Tonic is hexadecimal in MIL text; Scale
-/// and Chord take a `_`-joined list of signed semitone offsets; Inversion
+/// Value parser for a given stack. Tonic is a plain decimal semitone offset
+/// above C; Scale and Chord take a `_`-joined list of signed semitone
+/// offsets; Inversion
 /// takes a signed decimal count; the other stacks take decimal values.
 fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
     move |input: &str| match stack {
@@ -176,7 +195,7 @@ fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
             .map(Value::Chord)
             .parse(input),
         Stack::Inversion => inversion_value.parse(input),
-        Stack::Tonic => map_res(hex_digits, hex_tonic_value).parse(input),
+        Stack::Tonic => map_res(decimal, dec::<u8>).map(Value::Tonic).parse(input),
         Stack::Octave => map_res(decimal, dec::<u8>).map(Value::Octave).parse(input),
         Stack::Duration => map_res(decimal, dec::<u16>)
             .map(Value::Duration)
@@ -184,7 +203,21 @@ fn stack_value(stack: Stack) -> impl FnMut(&str) -> IResult<&str, Value> {
         Stack::Tempo => map_res(decimal, dec::<u16>).map(Value::Tempo).parse(input),
         Stack::Instrument => instrument_value.parse(input),
         Stack::Track => map_res(decimal, dec::<u8>).map(Value::Track).parse(input),
+        Stack::Velocity => map_res(decimal, velocity).map(Value::Velocity).parse(input),
     }
+}
+
+/// A Velocity value: an unsigned decimal in the MIDI range 0–127
+/// (roadmap.md). Larger values are a parse error, like the instrument bank
+/// maximum.
+fn velocity(text: &str) -> Result<u8, String> {
+    let velocity = dec::<u16>(text)?;
+    if velocity > u16::from(MAX_VELOCITY) {
+        return Err(format!(
+            "velocity {velocity} is above the MIDI maximum {MAX_VELOCITY}"
+        ));
+    }
+    Ok(velocity as u8)
 }
 
 /// An Inversion value: an optional `-` (a negative inversion moves the
@@ -313,10 +346,6 @@ fn decimal(input: &str) -> IResult<&str, &str> {
     take_while1(|c: char| c.is_ascii_digit()).parse(input)
 }
 
-fn hex_digits(input: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| c.is_ascii_hexdigit()).parse(input)
-}
-
 fn dec<T: std::str::FromStr>(text: &str) -> Result<T, String>
 where
     T::Err: std::fmt::Display,
@@ -328,12 +357,6 @@ fn scale_value(tones: Vec<i16>) -> Value {
     Scale::new(tones)
         .map(Value::Scale)
         .expect("a `_`-joined list has at least one tone")
-}
-
-fn hex_tonic_value(text: &str) -> Result<Value, String> {
-    u8::from_str_radix(text, 16)
-        .map(Value::Tonic)
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -660,8 +683,10 @@ SYNC 0 1 2 3
     }
 
     #[test]
-    fn parses_tonic_as_hex_and_scale_as_spec() {
-        let mil = parse("PUSH Tonic A\nPUSH Tonic B\nPUSH Scale 0_2_3_5_7_9_10\n").unwrap();
+    fn parses_tonic_as_decimal_and_scale_as_spec() {
+        // Tonic is a plain decimal semitone offset above C: 10 is A, 11 is
+        // B (the hexadecimal notation is gone).
+        let mil = parse("PUSH Tonic 10\nPUSH Tonic 11\nPUSH Scale 0_2_3_5_7_9_10\n").unwrap();
         assert_eq!(
             mil.statements(),
             &[
@@ -673,6 +698,13 @@ SYNC 0 1 2 3
                 ),
             ]
         );
+        // Hex letters are no longer tonic values.
+        assert!(parse("PUSH Tonic A\n").is_err());
+        assert!(parse("PUSH Tonic B\n").is_err());
+        // Two-digit tonics round-trip as written.
+        let text = "PUSH Tonic 11\nPOP Tonic\n";
+        let mil = parse(text).unwrap();
+        assert_eq!(crate::mil::emit::emit(&mil), text);
     }
 
     #[test]
@@ -782,6 +814,31 @@ SYNC 0 1 2 3
     }
 
     #[test]
+    fn parses_velocity_values() {
+        // The Velocity stack takes an unsigned decimal 0–127 (roadmap.md).
+        let mil = parse("PUSH Velocity 64\nPOP Velocity\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[
+                Statement::Push(Stack::Velocity, Value::Velocity(64)),
+                Statement::Pop(Stack::Velocity),
+            ]
+        );
+        // Both ends of the range round-trip through the emitter.
+        let text = "PUSH Velocity 0\nPUSH Velocity 127\n";
+        let mil = parse(text).unwrap();
+        let emitted = crate::mil::emit::emit(&mil);
+        assert_eq!(emitted, text, "emit(parse(text)) != text");
+        assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
+        // Above the MIDI maximum, negative, or not a number: no velocity.
+        assert!(parse("PUSH Velocity 128\n").is_err());
+        assert!(parse("PUSH Velocity 70000\n").is_err());
+        assert!(parse("PUSH Velocity -1\n").is_err());
+        assert!(parse("PUSH Velocity abc\n").is_err());
+        assert!(parse("PUSH Velocity\n").is_err());
+    }
+
+    #[test]
     fn parses_arp_statements() {
         // The chord-scale statement takes a 0-based signed scale index
         // (roadmap.md), the same index notation as a note degree.
@@ -802,6 +859,33 @@ SYNC 0 1 2 3
     #[test]
     fn arp_round_trips() {
         let text = "ARP 0\nPLAY 0 1 2\nPOP Scale\nPOP Chord\n";
+        let mil = parse(text).unwrap();
+        let emitted = crate::mil::emit::emit(&mil);
+        assert_eq!(emitted, text, "emit(parse(text)) != text");
+        assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
+    }
+
+    #[test]
+    fn parses_trpo_statements() {
+        // The transposition statement takes a signed semitone count
+        // (roadmap.md).
+        let mil = parse("TRPO 3\nTRPO -5\n").unwrap();
+        assert_eq!(mil.statements(), &[Statement::Trpo(3), Statement::Trpo(-5)]);
+        // The i16 bounds are enforced like the ARP degree.
+        assert!(parse("TRPO 32768\n").is_err());
+        assert!(parse("TRPO -32769\n").is_err());
+        assert!(parse("TRPO -32768\n").is_ok());
+        // A missing or bare `-` count is no TRPO.
+        assert!(parse("TRPO\n").is_err());
+        assert!(parse("TRPO -\n").is_err());
+        assert!(parse("TRPO abc\n").is_err());
+        // Accidentals are not part of the count notation.
+        assert!(parse("TRPO 0b\n").is_err());
+    }
+
+    #[test]
+    fn trpo_round_trips() {
+        let text = "TRPO -3\nPLAY 0\nPOP Tonic\nPOP Octave\n";
         let mil = parse(text).unwrap();
         let emitted = crate::mil::emit::emit(&mil);
         assert_eq!(emitted, text, "emit(parse(text)) != text");
