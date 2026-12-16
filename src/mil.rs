@@ -404,11 +404,15 @@ pub enum Statement {
     Sync(Vec<u8>),
     /// Build a chord scale (roadmap.md): pick the `degree`th note (a 0-based
     /// scale index, wrapping like [`Scale::note_semitones`]) from the top
-    /// Scale, expand it into the chord on top of the Chord stack, turn those
-    /// notes into a new Scale (rooted at the picked note) and push it — then
-    /// push the identity chord, so the wrapped notes play as bare scale notes
-    /// instead of expanding into the source chord again. Undo with
-    /// `POP Chord` and `POP Scale`.
+    /// Scale, expand it into the chord on top of the Chord stack as it
+    /// renders (re-voiced by the Inversion stack top, ascending), turn
+    /// those notes into a new Scale (rooted at the picked note) and push it
+    /// — then push the identity chord, so the wrapped notes play as bare
+    /// scale notes instead of expanding into the source chord again, and
+    /// pin the Inversion stack to 0 for the context (the identity chord is
+    /// no chord to expand; an outer `inv` must not re-voice it into a
+    /// transposition). Undo with `POP Inversion`, `POP Chord` and
+    /// `POP Scale`.
     Arp(i16),
     /// Transpose (roadmap.md): push the Tonic and Octave stacks shifted by
     /// `semitones` from the pitch the current values set. The pitch is

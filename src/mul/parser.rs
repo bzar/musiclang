@@ -768,8 +768,9 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         }
         // `arp N a` (roadmap.md): the degree word is a raw signed integer
         // (not an expression), then exactly one wrapped expression. Compiles
-        // to `ARP <degree> a POP Chord POP Scale`: the degree is a MUL note
-        // degree, shifted down by one like every positive note.
+        // to `ARP <degree> a POP Inversion POP Chord POP Scale`: the degree
+        // is a MUL note degree, shifted down by one like every positive
+        // note.
         Some(WordKind::Arp) => {
             let degree_start = skip_ws(input);
             let (input, num) = match word(degree_start) {

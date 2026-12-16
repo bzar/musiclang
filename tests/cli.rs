@@ -367,6 +367,7 @@ PUSH Octave 4
 PUSH Chord 0_4_7_11_14
 ARP 0
 PLAY 0 1 2 3 4
+POP Inversion
 POP Chord
 POP Scale
 POP Chord
@@ -389,6 +390,35 @@ POP Tonic
         "stderr: {}",
         zero.stderr
     );
+}
+
+#[test]
+fn inversions_and_arps_combine_end_to_end() {
+    // `M inv 1 arp 1 { 1 2 3 }` — the inv + arp combination: the inversion
+    // brackets the arp context, and the compiled ARP closes the Inversion 0
+    // it pins, so the outer `inv` re-voices only the derived chord scale
+    // (E4 G4 C5, ascending) and never the identity chord — re-voicing that
+    // one-tone chord would shift the whole arpeggio up an octave.
+    let mil = run(&["--to-mil"], b"M inv 1 arp 1 { 1 2 3 }\n");
+    assert!(mil.success, "stderr: {}", mil.stderr);
+    assert_eq!(
+        mil.stdout_str(),
+        "\
+PUSH Chord 0_4_7
+PUSH Inversion 1
+ARP 0
+PLAY 0 1 2
+POP Inversion
+POP Chord
+POP Scale
+POP Inversion
+POP Chord
+"
+    );
+    // And it survives the MIDI path.
+    let midi = run(&["-o", "-"], b"M inv 1 arp 1 { 1 2 3 }\n");
+    assert!(midi.success, "stderr: {}", midi.stderr);
+    assert_smf(&midi.stdout);
 }
 
 // -- Transposing (roadmap.md) ---------------------------------------------------

@@ -84,7 +84,7 @@ pub enum Expr {
     /// `arp N <expr>`: a chord scale head (roadmap.md). Derives a Scale from
     /// the Nth degree note of the current scale expanded by the current
     /// chord and opens an arpeggio context around the inner expression;
-    /// compiles to `ARP <degree> <inner> POP Chord POP Scale`.
+    /// compiles to `ARP <degree> <inner> POP Inversion POP Chord POP Scale`.
     Arp(Arp),
     /// `<N a`, `>N a`, `<<N a` or `>>N a`: a transposition head (roadmap.md).
     /// Shifts the pitch the current Tonic and Octave values set by a signed
@@ -138,8 +138,9 @@ pub enum Slot<T> {
 /// The compiler opens an arpeggio context around the inner expression: the
 /// MIL `ARP` statement derives a Scale from the Nth degree note of the
 /// current scale expanded by the current chord and pushes it together with
-/// the identity chord, so the wrapped notes play as bare scale notes. The
-/// compilation closes the context with `POP Chord` and `POP Scale`.
+/// the identity chord and a pinned inversion, so the wrapped notes play as
+/// bare scale notes. The compilation closes the context with `POP
+/// Inversion`, `POP Chord` and `POP Scale`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arp {
     /// 1-based degree in the parent scale: the note the arpeggio is built

@@ -14,7 +14,7 @@ The value stacks and their defaults are:
 - Chord = 0
   - Chord tones as root-relative semitone offsets (`_`-joined signed decimals, e.g. `0_4_7` for a major triad); every played note is rendered through the scale (the root) and then expanded into these constant intervals, so a chord's quality never depends on the current scale. The root alone is the default, so chord expansion is the identity until a chord is pushed
 - Inversion = 0
-  - A signed count of chord inversions applied when the Chord stack is rendered to MIDI: a positive N moves the chord's lowest tone up an octave N times, a negative N moves the highest tone down an octave N times instead
+  - A signed count of chord inversions applied when the Chord stack is rendered to MIDI: a positive N moves the chord's lowest tone up an octave N times, a negative N moves the highest tone down an octave N times instead. The re-voiced tones are rendered in ascending order
 - Tonic = 0
   - Semitone offset above C, a plain decimal (0 is C, 5 is F, 10 is A, 11 is B)
 - Octave = 4
@@ -33,7 +33,7 @@ The `PUSH <stack> <value>` and `POP <stack>` statement push/pop values to/from e
 
 The `PLAY <n0> [n1] [n2] ...` outputs the nth notes of the scale/duration/tempo/instrument indicated by the current top values of the value stacks as a MIDI notes on the specified track, each note expanded into the chord on top of the Chord stack, re-voiced by the Inversion stack top, and sounded with the velocity indicated by the Velocity stack top. A note event may carry its own duration as a `/`-suffix shorthand (`0/4`, `0_2_4/2`, `2/8.`), which overrides the Duration stack for that event; see "Note durations" in the MUL format. See "Note notation" for specifics.
 
-The `ARP <n>` statement opens a chord scale (see "Chord scales" in the MUL format): it picks the nth note (a 0-based scale index, wrapping like note degrees) from the top Scale, expands it into the chord on top of the Chord stack, and pushes those notes as a new Scale — degree 1 of the new scale is the picked note — then pushes the identity chord, so the notes played around it sound as bare scale notes. Close the context with `POP Chord` and `POP Scale`.
+The `ARP <n>` statement opens a chord scale (see "Chord scales" in the MUL format): it picks the nth note (a 0-based scale index, wrapping like note degrees) from the top Scale, expands it into the chord on top of the Chord stack as it renders — re-voiced by the Inversion stack top, ascending — and pushes those tones as a new Scale (degree 1 of the new scale is the picked note for a non-inverted chord) — then pushes the identity chord, so the notes played around it sound as bare scale notes, and pins the Inversion stack to 0 for the context: the identity chord is no chord to expand, and an outer `inv` must not re-voice it into a transposition. Close the context with `POP Inversion`, `POP Chord` and `POP Scale`.
 
 The `TRPO <n>` statement transposes (see "Transposing" in the MUL format): it pushes the Tonic and Octave stacks shifted by n semitones (a signed decimal) from the pitch the current values set — the pitch `Octave * 12 + Tonic` plus `n`, re-split into a new octave (floor division by 12, clamped to the unsigned range) and tonic (the remainder, 0–11). Close the context with `POP Tonic` and `POP Octave`.
 
@@ -222,7 +222,7 @@ POP Chord
 
 ### Inversions
 
-A chord inversion head `inv N <expr>` pushes N onto the Inversion stack around the wrapped expression, re-voicing the chord that every played note inside is expanded into when the MIL is rendered to MIDI. N is a signed decimal count: a positive N moves the chord's lowest tone up an octave N times — re-finding the lowest tone after each move — and a negative N moves the highest tone down an octave N times instead. Chord tones are semitone offsets, so an octave is unconditionally 12 semitones: a moved tone is always exactly 12 semitones above (or below) where it was, for any scale. Like every head, `inv` takes exactly one expression as its argument:
+A chord inversion head `inv N <expr>` pushes N onto the Inversion stack around the wrapped expression, re-voicing the chord that every played note inside is expanded into when the MIL is rendered to MIDI. N is a signed decimal count: a positive N moves the chord's lowest tone up an octave N times — re-finding the lowest tone after each move — and a negative N moves the highest tone down an octave N times instead. Chord tones are semitone offsets, so an octave is unconditionally 12 semitones: a moved tone is always exactly 12 semitones above (or below) where it was, for any scale. The re-voiced tones are rendered in ascending order — the first inversion of `0_4_7` renders `4_7_12`, E4 G4 C5 bottom-up — and an `arp` over an inverted chord walks that voicing in order (see "Chord scales"). Like every head, `inv` takes exactly one expression as its argument:
 
 ```MUL
 M inv 1 1
@@ -236,11 +236,11 @@ POP Inversion
 POP Chord
 ```
 
-In the default C4 major context this plays C5, E4 and G4 together: the major triad with its root moved up an octave (the first inversion). `inv 3` of the same triad plays C5, E5 and G5, and `inv -1` plays C4, E4 and G3. The keyword is case-sensitive, like `Scale` and `Chord`.
+In the default C4 major context this plays E4, G4 and C5 together: the major triad with its root moved up an octave (the first inversion), re-voiced ascending. `inv 3` of the same triad plays C5, E5 and G5, and `inv -1` plays G3, C4 and E4. The keyword is case-sensitive, like `Scale` and `Chord`.
 
 ### Chord scales
 
-A chord scale head `arp N <expr>` derives a Scale from the current chord's notes — for simple arpeggios. N is a degree in the parent scale (1-based like every MUL note; the zeroth degree does not exist): `ARP` picks that note, expands it into the chord on top of the Chord stack, and pushes the chord's tones as the new Scale, so degree 1 of the new scale is the picked note. It pushes the identity chord too, so the wrapped expression plays bare scale notes instead of expanding into the source chord again:
+A chord scale head `arp N <expr>` derives a Scale from the current chord's notes — for simple arpeggios. N is a degree in the parent scale (1-based like every MUL note; the zeroth degree does not exist): `ARP` picks that note, expands it into the chord on top of the Chord stack as it renders (re-voiced by the Inversion stack top, ascending), and pushes the chord's tones as the new Scale — degree 1 of the new scale is the picked note for a non-inverted chord. It pushes the identity chord too, so the wrapped expression plays bare scale notes instead of expanding into the source chord again, and pins the Inversion stack to 0 for the context: an `inv` around an `arp` re-voices the chord the scale is derived from, never the bare notes:
 
 ```MUL
 C4 M9 arp 1 { 1 2 3 4 5 }
@@ -252,6 +252,7 @@ PUSH Octave 4
 PUSH Chord 0_4_7_11_14
 ARP 0
 PLAY 0 1 2 3 4
+POP Inversion
 POP Chord
 POP Scale
 POP Chord
@@ -259,7 +260,7 @@ POP Octave
 POP Tonic
 ```
 
-`ARP 0` picks degree 1 (the tonic, 0-based index 0), expands it into the M9 chord — C4, E4, G4, B4, D5 — and pushes `0_4_7_11_14` as the new Scale; the wrapped `1 2 3 4 5` walks that scale and plays exactly those notes. Like every head, `arp` takes exactly one expression as its argument; the degree word is a plain signed integer (no accidentals), and the keyword is case-sensitive, like `Scale`, `Chord` and `inv`.
+`ARP 0` picks degree 1 (the tonic, 0-based index 0), expands it into the M9 chord — C4, E4, G4, B4, D5 — and pushes `0_4_7_11_14` as the new Scale; the wrapped `1 2 3 4 5` walks that scale and plays exactly those notes. Under an inversion the derived scale follows the re-voiced chord: `M inv 1 arp 1 { 1 2 3 }` derives `4_7_12` and plays E4, G4 and C5. Like every head, `arp` takes exactly one expression as its argument; the degree word is a plain signed integer (no accidentals), and the keyword is case-sensitive, like `Scale`, `Chord` and `inv`.
 
 ### Transposing
 

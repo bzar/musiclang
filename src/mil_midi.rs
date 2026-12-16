@@ -40,15 +40,21 @@
 //! - Chord inversion (roadmap.md): the top of the Inversion stack moves the
 //!   chord's lowest tone an octave (12 semitones) up per positive count,
 //!   re-finding the lowest tone after each move; negative counts move the
-//!   highest tone an octave down instead. The default 0 leaves the chord as
-//!   pushed.
+//!   highest tone an octave down instead. The re-voiced tones render in
+//!   ascending order, so a chord emits its notes bottom-up. The default 0
+//!   leaves the chord as pushed.
 //! - Chord scale (roadmap.md): `ARP N` picks the Nth note (a 0-based scale
 //!   index, wrapping like a note degree) from the top Scale, expands it into
-//!   the chord on top of the Chord stack, and pushes those notes as a new
-//!   Scale (rooted at the picked note, so degree 1 of the new scale is the
-//!   picked note). It also pushes the identity chord, so the wrapped notes
-//!   play as bare scale notes instead of expanding into the source chord
-//!   again; `POP Chord` and `POP Scale` restore the context.
+//!   the chord on top of the Chord stack as it renders — re-voiced by the
+//!   Inversion stack top, ascending — and pushes those tones as a new Scale
+//!   (rooted at the picked note, so degree 1 of the new scale is the picked
+//!   note for a non-inverted chord). It also pushes the identity chord, so
+//!   the wrapped notes play as bare scale notes instead of expanding into
+//!   the source chord again, and pins the Inversion stack to 0 for the
+//!   context: the identity chord means "no chord to expand", and an outer
+//!   `inv` must not re-voice it into a transposition (inverting a one-tone
+//!   chord moves it an octave). `POP Inversion`, `POP Chord` and `POP
+//!   Scale` restore the context.
 //! - Transposition (roadmap.md): `TRPO N` pushes the Tonic and Octave
 //!   stacks shifted by N semitones from the pitch the current values set
 //!   (`Octave * 12 + Tonic`), re-split into a new octave (floor division
@@ -474,14 +480,22 @@ impl State {
     /// `ARP <degree>` (roadmap.md): open the arpeggio context. Pick the
     /// `degree`th note (a 0-based scale index, wrapping like a note degree)
     /// from the top Scale, expand it into the chord on top of the Chord
-    /// stack, and push those notes as a new Scale — offsets relative to the
-    /// context root, so degree 1 of the new scale is exactly the picked
-    /// note. The identity chord is pushed too, so the notes played around
-    /// the ARP sound as bare scale notes instead of expanding into the
-    /// source chord again; `POP Chord` and `POP Scale` close the context.
+    /// stack as it renders — re-voiced by the Inversion stack top,
+    /// ascending — and push those tones as a new Scale: offsets relative to
+    /// the context root, so degree 1 of the new scale is exactly the picked
+    /// note for a non-inverted chord. The identity chord is pushed too, so
+    /// the notes played around the ARP sound as bare scale notes instead of
+    /// expanding into the source chord again, and the Inversion stack is
+    /// pinned to 0 for the context: the identity chord means "no chord to
+    /// expand", and an outer `inv` must not re-voice it into a transposition
+    /// (inverting a one-tone chord moves it an octave). `POP Inversion`,
+    /// `POP Chord` and `POP Scale` close the context.
     fn arp(&mut self, degree: i16) {
         let scale = self.top_scale().clone();
-        let chord = self.top_chord().to_vec();
+        // The chord scale derives from the chord as it renders: an arp
+        // under `inv N` walks the inverted voicing, ascending (the first
+        // inversion of a major triad derives `4_7_12` — E4 G4 C5).
+        let chord = invert_chord(self.top_chord(), self.top_inversion());
         // The picked note as a root-relative offset: `note_semitones`
         // without the tonic and octave contributions, so the new scale
         // stays rooted at the context tonic like any other scale.
@@ -498,6 +512,10 @@ impl State {
         // The identity chord keeps the wrapped notes bare: the source
         // chord's tones live on in the derived Scale.
         self.stacks[Stack::Chord as usize].push(Value::Chord(vec![0]));
+        // Pin the inversion for the context: bare notes carry no chord to
+        // re-voice, so an outer `inv` must not shift the whole arpeggio up
+        // an octave per count.
+        self.stacks[Stack::Inversion as usize].push(Value::Inversion(0));
         self.after_stack_change();
     }
 
@@ -627,7 +645,10 @@ impl State {
 /// re-finding the lowest tone after each move; a negative `inversion` moves
 /// the highest tone an octave down instead; `0` is the identity. Tones are
 /// semitone offsets, so an octave is unconditionally 12 semitones — an
-/// inverted chord keeps its pitches, only re-voiced across octaves.
+/// inverted chord keeps its pitches, only re-voiced across octaves. The
+/// result is in ascending order: a chord renders bottom-up, and an arp over
+/// an inverted chord walks the voicing in order (the first inversion of
+/// `0_4_7` is `4_7_12` — E4 G4 C5 — not C5 E4 G4).
 fn invert_chord(tones: &[i16], inversion: i16) -> Vec<i16> {
     let mut tones = tones.to_vec();
     for _ in 0..inversion.unsigned_abs() {
@@ -643,6 +664,7 @@ fn invert_chord(tones: &[i16], inversion: i16) -> Vec<i16> {
             *tone = tone.saturating_add(step);
         }
     }
+    tones.sort();
     tones
 }
 
@@ -986,31 +1008,31 @@ mod tests {
                 off(Channel::Ch1, 64, 67),
             ]
         );
-        // inv 1: 0_4_7 → 12_4_7 → C5 E4 G4 (first inversion, root an octave
-        // up). Tones emit in their (in-place) order: 12 first.
+        // inv 1: 0_4_7 → 4_7_12 → E4 G4 C5 (first inversion, root an octave
+        // up; the re-voiced tones render ascending).
         assert_eq!(
             inversion_track(1),
             vec![
                 tempo(0, 600_000),
-                on(Channel::Ch1, 0, 72),
                 on(Channel::Ch1, 0, 64),
                 on(Channel::Ch1, 0, 67),
-                off(Channel::Ch1, 64, 72),
+                on(Channel::Ch1, 0, 72),
                 off(Channel::Ch1, 64, 64),
                 off(Channel::Ch1, 64, 67),
+                off(Channel::Ch1, 64, 72),
             ]
         );
-        // inv 2: 0_4_7 → 12_16_7 → C5 E5 G4.
+        // inv 2: 0_4_7 → 7_12_16 → G4 C5 E5.
         assert_eq!(
             inversion_track(2),
             vec![
                 tempo(0, 600_000),
+                on(Channel::Ch1, 0, 67),
                 on(Channel::Ch1, 0, 72),
                 on(Channel::Ch1, 0, 76),
-                on(Channel::Ch1, 0, 67),
+                off(Channel::Ch1, 64, 67),
                 off(Channel::Ch1, 64, 72),
                 off(Channel::Ch1, 64, 76),
-                off(Channel::Ch1, 64, 67),
             ]
         );
         // inv 3: 0_4_7 → 12_16_19 → C5 E5 G5.
@@ -1030,31 +1052,32 @@ mod tests {
 
     #[test]
     fn negative_inversion_moves_the_highest_tone_down() {
-        // Negative counts move the highest tone an octave down instead.
-        // inv -1: 0_4_7 → 0_4_-5 → C4 E4 G3.
+        // Negative counts move the highest tone an octave down instead; the
+        // re-voiced tones render ascending.
+        // inv -1: 0_4_7 → -5_0_4 → G3 C4 E4.
         assert_eq!(
             inversion_track(-1),
             vec![
                 tempo(0, 600_000),
+                on(Channel::Ch1, 0, 55),
                 on(Channel::Ch1, 0, 60),
                 on(Channel::Ch1, 0, 64),
-                on(Channel::Ch1, 0, 55),
+                off(Channel::Ch1, 64, 55),
                 off(Channel::Ch1, 64, 60),
                 off(Channel::Ch1, 64, 64),
-                off(Channel::Ch1, 64, 55),
             ]
         );
-        // inv -2: 0_4_7 → 0_-8_-5 → C4 E3 G3.
+        // inv -2: 0_4_7 → -8_-5_0 → E3 G3 C4.
         assert_eq!(
             inversion_track(-2),
             vec![
                 tempo(0, 600_000),
-                on(Channel::Ch1, 0, 60),
                 on(Channel::Ch1, 0, 52),
                 on(Channel::Ch1, 0, 55),
-                off(Channel::Ch1, 64, 60),
+                on(Channel::Ch1, 0, 60),
                 off(Channel::Ch1, 64, 52),
                 off(Channel::Ch1, 64, 55),
+                off(Channel::Ch1, 64, 60),
             ]
         );
     }
@@ -1080,11 +1103,11 @@ mod tests {
             midi.tracks[0],
             vec![
                 tempo(0, 600_000),
-                // The moved root (C5) and the third (E4).
-                on(Channel::Ch1, 0, 72),
+                // The third (E4) and the moved root (C5), ascending.
                 on(Channel::Ch1, 0, 64),
-                off(Channel::Ch1, 64, 72),
+                on(Channel::Ch1, 0, 72),
                 off(Channel::Ch1, 64, 64),
+                off(Channel::Ch1, 64, 72),
             ]
         );
     }
@@ -1108,13 +1131,13 @@ mod tests {
             midi.tracks[0],
             vec![
                 tempo(0, 600_000),
-                // Inverted chord: C5 E4 G4 at tick 0 ...
-                on(Channel::Ch1, 0, 72),
+                // Inverted chord: E4 G4 C5 at tick 0 ...
                 on(Channel::Ch1, 0, 64),
                 on(Channel::Ch1, 0, 67),
-                off(Channel::Ch1, 64, 72),
+                on(Channel::Ch1, 0, 72),
                 off(Channel::Ch1, 64, 64),
                 off(Channel::Ch1, 64, 67),
+                off(Channel::Ch1, 64, 72),
                 // ... then the plain chord C4 E4 G4 at tick 64.
                 on(Channel::Ch1, 64, 60),
                 on(Channel::Ch1, 64, 64),
@@ -1144,20 +1167,20 @@ mod tests {
             midi.tracks[0],
             vec![
                 tempo(0, 600_000),
-                // Note 0 (C4) + inverted tones 12_4_7 → C5 E4 G4.
-                on(Channel::Ch1, 0, 72),
+                // Note 0 (C4) + inverted tones 4_7_12 → E4 G4 C5.
                 on(Channel::Ch1, 0, 64),
                 on(Channel::Ch1, 0, 67),
-                off(Channel::Ch1, 64, 72),
+                on(Channel::Ch1, 0, 72),
                 off(Channel::Ch1, 64, 64),
                 off(Channel::Ch1, 64, 67),
-                // Note 2 (E4) + inverted tones 12_4_7 → E5 G#4 B4.
-                on(Channel::Ch1, 64, 76),
+                off(Channel::Ch1, 64, 72),
+                // Note 2 (E4) + inverted tones 4_7_12 → G#4 B4 E5.
                 on(Channel::Ch1, 64, 68),
                 on(Channel::Ch1, 64, 71),
-                off(Channel::Ch1, 128, 76),
+                on(Channel::Ch1, 64, 76),
                 off(Channel::Ch1, 128, 68),
                 off(Channel::Ch1, 128, 71),
+                off(Channel::Ch1, 128, 76),
             ]
         );
     }
@@ -1722,6 +1745,7 @@ mod tests {
                  PUSH Chord 0_4_7_11_14\n\
                  ARP 0\n\
                  PLAY 0 1 2 3 4\n\
+                 POP Inversion\n\
                  POP Chord\n\
                  POP Scale\n\
                  POP Chord\n\
@@ -1754,8 +1778,10 @@ mod tests {
         // `arp 2` (ARP 1) in C4 major: the root is the second degree (D4);
         // the major triad on it becomes the scale 2_6_9, so degree 1
         // sounds D4 and degree 3 sounds A4.
-        let midi =
-            compile(&parse("PUSH Chord 0_4_7\nARP 1\nPLAY 0 2\nPOP Chord\nPOP Scale\n").unwrap());
+        let midi = compile(
+            &parse("PUSH Chord 0_4_7\nARP 1\nPLAY 0 2\nPOP Inversion\nPOP Chord\nPOP Scale\n")
+                .unwrap(),
+        );
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -1774,7 +1800,10 @@ mod tests {
         // POP Chord the source chord is back on top and expands the next
         // note again.
         let midi = compile(
-            &parse("PUSH Chord 0_4_7\nARP 0\nPLAY 0\nPOP Chord\nPOP Scale\nPLAY 0\n").unwrap(),
+            &parse(
+                "PUSH Chord 0_4_7\nARP 0\nPLAY 0\nPOP Inversion\nPOP Chord\nPOP Scale\nPLAY 0\n",
+            )
+            .unwrap(),
         );
         assert_eq!(
             midi.tracks[0],
@@ -1798,8 +1827,10 @@ mod tests {
     fn arp_takes_negative_degrees_from_the_preceding_octaves() {
         // ARP -1 picks the note before the tonic (B3): the major triad on
         // it becomes the scale -1_3_7; degree 1 sounds B3.
-        let midi =
-            compile(&parse("PUSH Chord 0_4_7\nARP -1\nPLAY 0\nPOP Chord\nPOP Scale\n").unwrap());
+        let midi = compile(
+            &parse("PUSH Chord 0_4_7\nARP -1\nPLAY 0\nPOP Inversion\nPOP Chord\nPOP Scale\n")
+                .unwrap(),
+        );
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -1815,7 +1846,8 @@ mod tests {
         // With no chord pushed the chord is the root alone: the derived
         // scale is the picked note itself, and degree 2 wraps it an octave
         // up.
-        let midi = compile(&parse("ARP 0\nPLAY 0 1\nPOP Chord\nPOP Scale\n").unwrap());
+        let midi =
+            compile(&parse("ARP 0\nPLAY 0 1\nPOP Inversion\nPOP Chord\nPOP Scale\n").unwrap());
         assert_eq!(
             midi.tracks[0],
             vec![
@@ -1824,6 +1856,42 @@ mod tests {
                 off(Channel::Ch1, 64, 60),
                 on(Channel::Ch1, 64, 72), // C5: the one-note scale wraps
                 off(Channel::Ch1, 128, 72),
+            ]
+        );
+    }
+
+    #[test]
+    fn arp_under_an_inversion_walks_the_inverted_voicing() {
+        // `M inv 1 arp 1 { 1 2 3 }` — the inv + arp combination: the outer
+        // `inv 1` brackets the arp context. ARP derives the chord scale from
+        // the inverted chord — `4_7_12`, ascending — and pins the Inversion
+        // stack to 0 for the context, so the identity chord it pushes is not
+        // re-voiced into a transposition: the arpeggio walks E4 G4 C5, not
+        // C5 E5 G5.
+        let midi = compile(
+            &parse(
+                "PUSH Chord 0_4_7\n\
+                 PUSH Inversion 1\n\
+                 ARP 0\n\
+                 PLAY 0 1 2\n\
+                 POP Inversion\n\
+                 POP Chord\n\
+                 POP Scale\n\
+                 POP Inversion\n\
+                 POP Chord\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 64), // E4
+                off(Channel::Ch1, 64, 64),
+                on(Channel::Ch1, 64, 67), // G4
+                off(Channel::Ch1, 128, 67),
+                on(Channel::Ch1, 128, 72), // C5
+                off(Channel::Ch1, 192, 72),
             ]
         );
     }

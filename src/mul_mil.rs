@@ -19,9 +19,10 @@
 //!   Pauses carry no degree and pass through unchanged.
 //! - Arp expressions (`arp N a`, roadmap.md) open a chord-scale context:
 //!   `ARP <degree>` (the degree shifted down by one like every note) picks
-//!   that note from the current scale, expands it into the current chord,
-//!   and pushes the result with the identity chord; the inner expression
-//!   compiles inside the context, closed by `POP Chord` and `POP Scale`.
+//!   that note from the current scale, expands it into the current chord as
+//!   it renders, and pushes the result with the identity chord and a pinned
+//!   inversion; the inner expression compiles inside the context, closed by
+//!   `POP Inversion`, `POP Chord` and `POP Scale`.
 //! - Transposition expressions (`<N a`, `>N a`, `<<N a`, `>>N a`; roadmap.md)
 //!   open a transposition context: `TRPO <semitones>` (the count resolved:
 //!   octaves are 12 semitones, `<`/`<<` are negative) pushes the Tonic and
@@ -153,11 +154,13 @@ fn compile_expr(expr: &Expr, state: &mut State) -> Vec<Statement> {
         Expr::Context(ctx) => compile_context(ctx, state),
         Expr::Arp(arp) => {
             // `arp N a` (roadmap.md): open the arpeggio context (the ARP
-            // statement pushes the derived Scale and the identity chord),
-            // compile the inner expression inside it, close it. Positive
-            // degrees shift down by one like every note.
+            // statement pushes the derived Scale, the identity chord and
+            // the pinned inversion), compile the inner expression inside
+            // it, close it in reverse push order. Positive degrees shift
+            // down by one like every note.
             let mut out = vec![Statement::Arp(mil_degree(slot_value(&arp.degree)))];
             out.extend(compile_expr(&arp.inner, state));
+            out.push(Statement::Pop(Stack::Inversion));
             out.push(Statement::Pop(Stack::Chord));
             out.push(Statement::Pop(Stack::Scale));
             out
@@ -781,6 +784,7 @@ PUSH Octave 4
 PUSH Chord 0_4_7_11_14
 ARP 0
 PLAY 0 1 2 3 4
+POP Inversion
 POP Chord
 POP Scale
 POP Chord
@@ -796,15 +800,15 @@ POP Tonic
         // one like every note, negatives pass through.
         assert_eq!(
             compile_to_text("arp 1 1"),
-            "ARP 0\nPLAY 0\nPOP Chord\nPOP Scale\n"
+            "ARP 0\nPLAY 0\nPOP Inversion\nPOP Chord\nPOP Scale\n"
         );
         assert_eq!(
             compile_to_text("arp 2 1"),
-            "ARP 1\nPLAY 0\nPOP Chord\nPOP Scale\n"
+            "ARP 1\nPLAY 0\nPOP Inversion\nPOP Chord\nPOP Scale\n"
         );
         assert_eq!(
             compile_to_text("arp -1 1"),
-            "ARP -1\nPLAY 0\nPOP Chord\nPOP Scale\n"
+            "ARP -1\nPLAY 0\nPOP Inversion\nPOP Chord\nPOP Scale\n"
         );
     }
 
@@ -819,6 +823,7 @@ POP Tonic
 PUSH Scale 0_2_3_5_7_9_10
 ARP 0
 PLAY 0
+POP Inversion
 POP Chord
 POP Scale
 POP Scale
@@ -830,8 +835,33 @@ POP Scale
 PUSH Chord 0_4_7_11_14
 ARP 1
 PLAY 0
+POP Inversion
 POP Chord
 POP Scale
+POP Chord
+"
+        );
+    }
+
+    #[test]
+    fn arp_under_an_inversion_closes_its_pinned_inversion() {
+        // `M inv 1 arp 1 { 1 2 3 }` — the inv + arp combination: the outer
+        // `inv 1` brackets the whole arp context, and the compiled ARP
+        // closes the Inversion 0 it pins with a `POP Inversion`, so the
+        // outer inversion re-voices only the derived chord scale (E4 G4
+        // C5, see mil_midi) and never the identity chord — inverting that
+        // one-tone chord would shift the whole arpeggio up an octave.
+        assert_eq!(
+            compile_to_text("M inv 1 arp 1 { 1 2 3 }"),
+            "\
+PUSH Chord 0_4_7
+PUSH Inversion 1
+ARP 0
+PLAY 0 1 2
+POP Inversion
+POP Chord
+POP Scale
+POP Inversion
 POP Chord
 "
         );
@@ -1424,11 +1454,13 @@ SYNC 0 1 2
                     Statement::Pop(stack) => pops[stack as usize] += 1,
                     Statement::Play(_) | Statement::Sync(_) => {}
                     // ARP opens the arpeggio context: it pushes the derived
-                    // Scale and the identity chord (closed by the compiled
-                    // `POP Chord` and `POP Scale`).
+                    // Scale, the identity chord and the pinned inversion
+                    // (closed by the compiled `POP Inversion`, `POP Chord`
+                    // and `POP Scale`).
                     Statement::Arp(_) => {
                         pushes[Stack::Scale as usize] += 1;
                         pushes[Stack::Chord as usize] += 1;
+                        pushes[Stack::Inversion as usize] += 1;
                     }
                     // TRPO opens the transposition context: it pushes the
                     // new Tonic and Octave (closed by the compiled
@@ -1486,6 +1518,8 @@ SYNC 0 1 2
             "C4 M9 arp 1 { 1 2 3 4 5 }",
             "dorian arp 1 1",
             "M9 arp 2 M arp 1 1",
+            "M inv 1 arp 1 { 1 2 3 }",
+            "inv 1 arp 2 { 1 3 5 }",
             // Transposition (roadmap.md).
             "<3 1",
             ">3 1",
