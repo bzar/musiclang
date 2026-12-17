@@ -43,6 +43,8 @@ Track positions can be synced with `SYNC <target 1> <target 2> [target 3] [targe
 
 The MUL text format represents a sequence of expressions that evaluate into MIL statements.
 
+Comments are ignored: `//` marks the rest of the line as a comment, and `/* ... */` marks a block comment (which may span lines; the first `*/` closes it, so block comments do not nest). An unterminated block comment is a parse error.
+
 A simple example of a MUL file would be
 
 ```

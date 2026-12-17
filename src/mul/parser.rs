@@ -2,9 +2,18 @@
 //!
 //! A MUL file is a whitespace-separated sequence of expressions. Tokens are
 //! either structural characters (`{` `}` `[` `]`) or *words*: the longest run
-//! of characters that are neither whitespace nor structural. The expression
-//! parser reads one token, classifies it, and — if it is a function head —
-//! recursively reads the single expression it wraps.
+//! of characters that are neither whitespace nor structural, ending at a
+//! comment start (`//` or `/*`) as well. The expression parser reads one
+//! token, classifies it, and — if it is a function head — recursively reads
+//! the single expression it wraps.
+//!
+//! # Comments
+//!
+//! `//` marks the rest of the line as a comment; `/* ... */` marks a block
+//! comment (which may span lines; the first `*/` closes it, so block
+//! comments do not nest). Comments are trivia: [`skip_trivia`] skips them
+//! wherever whitespace is skipped, and an unterminated block comment is an
+//! error.
 //!
 //! # `let` definitions (Step 1 of `functions-plan.md`)
 //!
@@ -76,8 +85,8 @@
 //! point: it knows only the primitives.
 
 use nom::{
-    IResult, Parser,
-    bytes::complete::{tag, take_while1},
+    IResult,
+    bytes::complete::tag,
     error::{ErrorKind, ParseError},
 };
 
@@ -116,15 +125,11 @@ impl<'a> MulErr<'a> {
 }
 
 impl<'a> ParseError<&'a str> for MulErr<'a> {
-    fn from_error_kind(input: &'a str, kind: ErrorKind) -> Self {
-        // The only nom combinators used are `tag` (structural characters,
-        // always present where they are called) and `take_while1` (`word`,
-        // which fails at end of input or on a stray closer).
-        let message = match kind {
-            ErrorKind::TakeWhile1 => "expected an expression",
-            _ => "unexpected input",
-        };
-        MulErr::new(input, message)
+    fn from_error_kind(input: &'a str, _kind: ErrorKind) -> Self {
+        // The only nom combinator used is `tag` (structural characters,
+        // always present where they are called); `word` builds its own
+        // error.
+        MulErr::new(input, "unexpected input")
     }
 
     fn append(_input: &'a str, _kind: ErrorKind, other: Self) -> Self {
@@ -183,13 +188,27 @@ pub fn parse_with_prelude_multi(sources: &[(&str, &str)]) -> Result<Mul, String>
 /// definitions (shared by [`parse`] and [`parse_with_prelude`]).
 fn parse_inner(text: &str, scope: &mut Scope) -> Result<Vec<Expr>, String> {
     let mut exprs = Vec::new();
-    let mut rest = skip_ws(text);
+    let mut rest = text;
     while !rest.is_empty() {
+        // Skip whitespace and comments between items; an unterminated block
+        // comment is an error.
+        rest = match skip_trivia(rest) {
+            Ok(next) => next,
+            Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
+                return Err(format_error(text, e));
+            }
+            Err(nom::Err::Incomplete(_)) => {
+                return Err("MUL parse error: unexpected end of input".to_string());
+            }
+        };
+        if rest.is_empty() {
+            break;
+        }
         // A `let` item starts with the reserved word `let` (a whole word);
         // anything else is an expression.
         if matches!(word(rest), Ok((_, "let"))) {
             match let_item(rest, scope) {
-                Ok((next, ())) => rest = skip_ws(next),
+                Ok((next, ())) => rest = next,
                 Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
                     return Err(format_error(text, e));
                 }
@@ -201,7 +220,7 @@ fn parse_inner(text: &str, scope: &mut Scope) -> Result<Vec<Expr>, String> {
             match expr(rest, scope, &[]) {
                 Ok((next, e)) => {
                     exprs.push(e);
-                    rest = skip_ws(next);
+                    rest = next;
                 }
                 Err(nom::Err::Error(e) | nom::Err::Failure(e)) => {
                     return Err(format_error(text, e));
@@ -460,7 +479,7 @@ fn let_item<'a>(input: &'a str, scope: &mut Scope) -> PResult<'a, ()> {
     // The reserved word `let` (peeked by the caller).
     let (input, _) = word(input)?;
     // The defined name.
-    let name_start = skip_ws(input);
+    let name_start = skip_trivia(input)?;
     let (input, name) = match word(name_start) {
         Ok(ok) => ok,
         Err(_) => {
@@ -479,7 +498,7 @@ fn let_item<'a>(input: &'a str, scope: &mut Scope) -> PResult<'a, ()> {
     }
     // Parameters up to `=`.
     let mut params = Vec::new();
-    let mut rest = skip_ws(input);
+    let mut rest = skip_trivia(input)?;
     loop {
         if let Some(after) = rest.strip_prefix('=') {
             rest = after;
@@ -489,7 +508,7 @@ fn let_item<'a>(input: &'a str, scope: &mut Scope) -> PResult<'a, ()> {
             Ok((next, p)) => {
                 validate_name(p, rest)?;
                 params.push(p.to_string());
-                rest = skip_ws(next);
+                rest = skip_trivia(next)?;
             }
             Err(_) => return Err(nom::Err::Failure(MulErr::new(rest, "`let` expects `=`"))),
         }
@@ -633,11 +652,41 @@ fn skip_ws(input: &str) -> &str {
     &input[idx..]
 }
 
+/// Skip leading whitespace and comments: `//` to the end of the line, and
+/// `/* ... */` blocks (which may span lines; the first `*/` closes the
+/// comment). An unterminated block comment is an unrecoverable error.
+fn skip_trivia<'a>(input: &'a str) -> Result<&'a str, nom::Err<MulErr<'a>>> {
+    let mut rest = skip_ws(input);
+    loop {
+        if let Some(after) = rest.strip_prefix("//") {
+            // A line comment runs to the end of the line (the newline is
+            // plain whitespace from here on).
+            rest = match after.find('\n') {
+                Some(nl) => &after[nl..],
+                None => "",
+            };
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(pos) => rest = &after[pos + 2..],
+                None => {
+                    return Err(nom::Err::Failure(MulErr::new(
+                        rest,
+                        "unterminated block comment",
+                    )));
+                }
+            }
+        } else {
+            return Ok(rest);
+        }
+        rest = skip_ws(rest);
+    }
+}
+
 /// Parse one expression. `scope` holds the `let` bindings in scope; `params`
 /// are the parameters of the binding whose body is being parsed (empty at the
 /// top level).
 fn expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a, Expr> {
-    let input = skip_ws(input);
+    let input = skip_trivia(input)?;
     if input.starts_with('{') {
         sequence(input, scope, params)
     } else if input.starts_with('[') {
@@ -653,7 +702,7 @@ fn sequence<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a,
     let mut exprs = Vec::new();
     let mut rest = input;
     loop {
-        rest = skip_ws(rest);
+        rest = skip_trivia(rest)?;
         if let Some(after) = rest.strip_prefix('}') {
             rest = after;
             break;
@@ -675,7 +724,7 @@ fn concurrent<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'
     let mut exprs = Vec::new();
     let mut rest = input;
     loop {
-        rest = skip_ws(rest);
+        rest = skip_trivia(rest)?;
         if let Some(after) = rest.strip_prefix(']') {
             rest = after;
             break;
@@ -738,7 +787,7 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         // (not an expression), then exactly one wrapped expression. Compiles
         // like any context: push Inversion N around `a`, pop after.
         Some(WordKind::Inv) => {
-            let count_start = skip_ws(input);
+            let count_start = skip_trivia(input)?;
             let (input, num) = match word(count_start) {
                 Ok(ok) => ok,
                 Err(_) => {
@@ -772,7 +821,7 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         // is a MUL note degree, shifted down by one like every positive
         // note.
         Some(WordKind::Arp) => {
-            let degree_start = skip_ws(input);
+            let degree_start = skip_trivia(input)?;
             let (input, num) = match word(degree_start) {
                 Ok(ok) => ok,
                 Err(_) => {
@@ -844,7 +893,7 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
             Ok((input, Expr::Sequence(vec![inner; count as usize])))
         }
         Some(WordKind::Tempo) => {
-            let input = skip_ws(input);
+            let input = skip_trivia(input)?;
             let tempo_start = input;
             let (input, num) = word(input)?;
             // A value parameter of the binding being defined defers (a
@@ -871,7 +920,7 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         // one wrapped expression. Compiles like any context: push Instrument
         // around `a`, pop after.
         Some(WordKind::Instrument) => {
-            let input = skip_ws(input);
+            let input = skip_trivia(input)?;
             let number_start = input;
             let (input, num) = word(input)?;
             let Some((bank, program)) = parse_instrument_number(num) else {
@@ -892,7 +941,7 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         // around `a`, pop after. (The bare `1/4 a` form is gone: `1/4` is
         // now a note with its own duration shorthand.)
         Some(WordKind::Len) => {
-            let fraction_start = skip_ws(input);
+            let fraction_start = skip_trivia(input)?;
             let (input, fraction) = match word(fraction_start) {
                 Ok(ok) => ok,
                 Err(_) => {
@@ -919,7 +968,7 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
         // expression. Compiles like any context: push Velocity N around
         // `a`, pop after.
         Some(WordKind::Vel) => {
-            let velocity_start = skip_ws(input);
+            let velocity_start = skip_trivia(input)?;
             let (input, num) = match word(velocity_start) {
                 Ok(ok) => ok,
                 Err(_) => {
@@ -1026,7 +1075,7 @@ fn apply_binding<'a>(
                 }
             },
             ParamKind::Value(slots) => {
-                let value_start = skip_ws(rest);
+                let value_start = skip_trivia(rest)?;
                 let (next, token) = match word(value_start) {
                     Ok(ok) => ok,
                     Err(_) => {
@@ -1056,12 +1105,28 @@ fn apply_binding<'a>(
 }
 
 /// Read one word: the longest run of characters that are neither whitespace
-/// nor a structural character.
+/// nor a structural character, ending at a comment start (`//` or `/*`) as
+/// well — a comment may begin right after a word (`1// two` is the note `1`
+/// with a line comment). A lone `/` is an ordinary word character (duration
+/// shorthands like `1/4`), so only `//` and `/*` end the word.
 fn word<'a>(input: &'a str) -> PResult<'a, &'a str> {
-    take_while1::<_, &'a str, MulErr<'a>>(|c: char| {
-        !c.is_whitespace() && !matches!(c, '{' | '}' | '[' | ']')
-    })
-    .parse(input)
+    let end = input
+        .char_indices()
+        .find(|(i, c)| {
+            c.is_whitespace()
+                || matches!(c, '{' | '}' | '[' | ']')
+                || (*c == '/'
+                    && matches!(
+                        input[i + 1..].chars().next(),
+                        Some('/') | Some('*')
+                    ))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(input.len());
+    if end == 0 {
+        return Err(nom::Err::Error(MulErr::new(input, "expected an expression")));
+    }
+    Ok((&input[end..], &input[..end]))
 }
 
 /// The kind of a word token.
@@ -1455,7 +1520,7 @@ fn parse_note(w: &str) -> Option<NoteTok> {
 /// [`Scale::from_spec`] (any non-empty length; the same chord-like notation
 /// as `Chord`'s spec — see roadmap.md). The error points at the spec word.
 fn scale_spec<'a>(input: &'a str) -> PResult<'a, Scale> {
-    let spec_start = skip_ws(input);
+    let spec_start = skip_trivia(input)?;
     let (input, spec) = match word(spec_start) {
         Ok(ok) => ok,
         Err(_) => {
@@ -1478,7 +1543,7 @@ fn scale_spec<'a>(input: &'a str) -> PResult<'a, Scale> {
 /// part is a signed semitone offset from the root (`0` is the root itself,
 /// negative tones sit below it). The error points at the spec word.
 fn chord_spec<'a>(input: &'a str) -> PResult<'a, Vec<i16>> {
-    let spec_start = skip_ws(input);
+    let spec_start = skip_trivia(input)?;
     let (input, spec) = match word(spec_start) {
         Ok(ok) => ok,
         Err(_) => {
@@ -2120,6 +2185,78 @@ G major {
     fn accepts_empty_input() {
         assert!(parse("").unwrap().exprs().is_empty());
         assert!(parse("   \n\t  \n").unwrap().exprs().is_empty());
+    }
+
+    // -- Comments -------------------------------------------------------------
+
+    #[test]
+    fn line_comments_run_to_end_of_line() {
+        // `//` marks the rest of the line as a comment.
+        let mul = parse("1 // first\n3 5 // last").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0), note(3, 0), note(5, 0)]);
+        // A comment may begin right after a word (no separating whitespace).
+        let mul = parse("1//first\n3//last").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0), note(3, 0)]);
+        // At the end of input, with no trailing newline.
+        let mul = parse("1 // done").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0)]);
+    }
+
+    #[test]
+    fn block_comments_may_span_lines() {
+        let mul = parse("1 /* one */ 3 /* two\nthree */ 5").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0), note(3, 0), note(5, 0)]);
+        // The first `*/` closes the comment; block comments do not nest.
+        let mul = parse("1 /* outer /* inner */ 3").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0), note(3, 0)]);
+        // A comment may begin right after a word.
+        let mul = parse("1/*one*/3").unwrap();
+        assert_eq!(mul.exprs(), &[note(1, 0), note(3, 0)]);
+    }
+
+    #[test]
+    fn comments_are_trivia_everywhere_whitespace_is() {
+        // A comment-only file is an empty program.
+        assert!(parse("// nothing\n/* here\nneither */").unwrap().exprs().is_empty());
+        // Between a head and its raw word / wrapped expression.
+        assert_eq!(
+            parse("inv /* c */ 1 1").unwrap().exprs(),
+            parse("inv 1 1").unwrap().exprs()
+        );
+        assert_eq!(
+            parse("tempo // c\n60 1").unwrap().exprs(),
+            parse("tempo 60 1").unwrap().exprs()
+        );
+        assert_eq!(
+            parse("Scale 0_2_4_5_7_9_11 /* c */ 1").unwrap().exprs(),
+            parse("Scale 0_2_4_5_7_9_11 1").unwrap().exprs()
+        );
+        // Inside blocks, and around `let` items.
+        assert_eq!(
+            parse("{ 1 /* c */ 3 }").unwrap().exprs(),
+            parse("{ 1 3 }").unwrap().exprs()
+        );
+        assert_eq!(
+            parse("let /* c */ q = 1 // trailing\nq").unwrap().exprs(),
+            parse("let q = 1\nq").unwrap().exprs()
+        );
+        // Duration shorthands are unaffected: a lone `/` is an ordinary
+        // word character, only `//` and `/*` start comments.
+        assert_eq!(
+            parse("1/4 -/4 1_3_5/2").unwrap().exprs(),
+            parse("1/4 -/4 1_3_5/2").unwrap().exprs()
+        );
+        assert!(parse("len 1/4 1").is_ok());
+    }
+
+    #[test]
+    fn rejects_unterminated_block_comments() {
+        let err = parse("1 /* open").unwrap_err();
+        assert!(err.contains("unterminated block comment"), "{err}");
+        let err = parse("/* open\nmore").unwrap_err();
+        assert!(err.contains("unterminated block comment"), "{err}");
+        // A closed block comment followed by an open one still errors.
+        assert!(parse("/* ok */ /* open").is_err());
     }
 
     #[test]
