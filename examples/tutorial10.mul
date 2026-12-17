@@ -1,0 +1,25 @@
+let piano a = Instrument 0/0 a
+let cello a = Instrument 0/42 a
+let A = { inv 1 M { 2x 1 } M { 2x 5 } m { 2x 6 } M { 5 - } }
+let B = { M { 2x 4 } m { 2x 3 } m { 2x 2 } M { 1/2 } }
+let C = { M { 2x 5 } M { 2x 4 } m { 2x 3 } m { 2 - } }
+let D = { M { 2x 5 } M { 2x 4 } m { 2x 3 } m { 2/2 } }
+let bass-a = { 1 5 4 1 }
+let bass-b = { 4 1 5 1 }
+let bass-cd = { 2x { 5 4 1 5 } }
+major F5 tempo 60 {
+  vel 80 { C4 M arp 1 { 1 2 3 4 } }
+  [
+    piano len 1/4 {
+      vel 104 { A B C D }
+      >2 { A B }
+      vel 96 { 1# 7b }
+      vel 127 { 1_3_5/2 }
+    }
+    cello len 1/2 F3 {
+      vel 72 { bass-a bass-b bass-cd }
+      >2 { bass-a bass-b }
+      vel 90 { 3 2 1 1 }
+    }
+  ]
+}
