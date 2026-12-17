@@ -194,7 +194,7 @@ fn literal_events(lit: &Literal) -> Vec<PlayEvent> {
             toks.iter().map(mil_note).collect(),
             *duration,
         )],
-        Literal::Pause => vec![PlayEvent::Pause],
+        Literal::Pause(duration) => vec![PlayEvent::Pause(*duration)],
     }
 }
 
@@ -1000,6 +1000,13 @@ POP Tonic
     #[test]
     fn pauses_join_the_run() {
         assert_eq!(compile_to_text("1 - 3"), "PLAY 0 - 2\n");
+    }
+
+    #[test]
+    fn pause_duration_shorthands_ride_the_events() {
+        // `-/4.` is a dotted quarter pause (1/4 + 1/8); the shorthand
+        // rides into the MIL event like a note's.
+        assert_eq!(compile_to_text("1 -/4 -/4. 3"), "PLAY 0 -/4 -/4. 2\n");
     }
 
     #[test]

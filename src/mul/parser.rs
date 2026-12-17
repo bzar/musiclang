@@ -719,7 +719,7 @@ fn word_expr<'a>(input: &'a str, scope: &Scope, params: &[String]) -> PResult<'a
     match classify_word(w) {
         Some(WordKind::Note(tok, duration)) => Ok((input, note_expr(tok, duration))),
         Some(WordKind::ChordNotes(toks, duration)) => Ok((input, notes_expr(toks, duration))),
-        Some(WordKind::Pause) => Ok((input, pause_expr())),
+        Some(WordKind::Pause(duration)) => Ok((input, pause_expr(duration))),
         // `Scale`/`Chord` (Step 2 of functions-plan.md): the spec is a raw
         // word (not an expression), then exactly one wrapped expression.
         // `Scale` desugars to a scale-push context at parse time; `Chord`
@@ -1105,7 +1105,9 @@ enum WordKind {
         tonic: u8,
         octave: Option<u8>,
     },
-    Pause,
+    /// `-` — a pause, optionally with its own `/den[.]` duration shorthand
+    /// (`-/4`, `-/4.`).
+    Pause(Option<NoteDuration>),
 }
 
 /// Classify a word token into a [`WordKind`], or `None` if it is not a
@@ -1181,9 +1183,15 @@ fn classify_word(w: &str) -> Option<WordKind> {
         }
         return Some(WordKind::Note(parse_note(w)?, None));
     }
-    // Pause.
+    // Pause: the bare `-`, or `-` with its own `/den[.]` duration
+    // shorthand (`-/4`, `-/4.`) — the same suffix as a note's.
     if w == "-" {
-        return Some(WordKind::Pause);
+        return Some(WordKind::Pause(None));
+    }
+    if let Some((base, duration)) = split_note_duration(w)
+        && base == "-"
+    {
+        return Some(WordKind::Pause(Some(duration)));
     }
     None
 }
@@ -1517,8 +1525,8 @@ fn context_expr(pushes: Vec<Push>, inner: Expr) -> Expr {
     })
 }
 
-fn pause_expr() -> Expr {
-    Expr::Literal(Literal::Pause)
+fn pause_expr(duration: Option<NoteDuration>) -> Expr {
+    Expr::Literal(Literal::Pause(duration))
 }
 
 #[cfg(test)]
@@ -1545,7 +1553,25 @@ mod tests {
     #[test]
     fn parses_a_pause() {
         let mul = parse("-").unwrap();
-        assert_eq!(mul.exprs(), &[Expr::Literal(Literal::Pause)]);
+        assert_eq!(mul.exprs(), &[Expr::Literal(Literal::Pause(None))]);
+    }
+
+    #[test]
+    fn parses_pause_durations() {
+        // `-/4` is a pause with its own quarter-note duration, `-/4.` a
+        // dotted one (1/4 + 1/8) — the same `/den[.]` shorthand as a note.
+        let mul = parse("- -/4 -/4.").unwrap();
+        assert_eq!(
+            mul.exprs(),
+            &[
+                Expr::Literal(Literal::Pause(None)),
+                Expr::Literal(Literal::Pause(Some(NoteDuration::new(4, false)))),
+                Expr::Literal(Literal::Pause(Some(NoteDuration::new(4, true)))),
+            ]
+        );
+        // A malformed shorthand is not a pause (nor anything else).
+        assert!(parse("-/").is_err());
+        assert!(parse("-/x").is_err());
     }
 
     #[test]
@@ -1849,7 +1875,7 @@ mod tests {
                 pushes: vec![Push::Tempo(Slot::Value(60))],
                 inner: Box::new(Expr::Sequence(vec![
                     note(1, 0),
-                    Expr::Literal(Literal::Pause),
+                    Expr::Literal(Literal::Pause(None)),
                 ])),
             })]
         );
@@ -2052,7 +2078,7 @@ G major {
             note(5, 0),
             note(5, 0),
             note(4, 0),
-            Expr::Literal(Literal::Pause),
+            Expr::Literal(Literal::Pause(None)),
             note(4, 0),
             note(4, 0),
             note(3, 0),
@@ -2060,7 +2086,7 @@ G major {
             note(2, 0),
             note(2, 0),
             note(1, 0),
-            Expr::Literal(Literal::Pause),
+            Expr::Literal(Literal::Pause(None)),
         ]);
         let expr1 = Expr::Context(Context {
             pushes: vec![Push::Tonic(0), Push::Octave(4)],

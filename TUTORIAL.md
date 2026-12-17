@@ -519,7 +519,7 @@ Every MUL feature, and where it showed up:
 | Scale | `major`, `dorian`, …; `Scale 0_2_3_5_7_9_10 <expr>` | 4 |
 | Tempo | `tempo 60` | 3 |
 | Duration block | `len 1/4`, dotted `1/4.` | 3 |
-| Per-note duration | `1/2`, `1_3_5/2`, `3/8.` | 3, 10 |
+| Per-note duration | `1/2`, `1_3_5/2`, `3/8.`, pause `-/4.` | 3, 10 |
 | Chord | `M`, `m7`, `Dom7#9`, …; `Chord 0_4_7 <expr>` | 4 |
 | Degree chords | `I`–`VII`, `i`–`vii` | 4 (mentioned) |
 | Accidentals | `1#`, `7b` | 4 (mentioned), 10 |

@@ -332,7 +332,8 @@ impl State {
             // (roadmap.md); plain notes and pauses take the stack value.
             let duration = match event {
                 PlayEvent::Notes(_, Some(duration)) => u32::from(duration.to_256ths()),
-                PlayEvent::Notes(_, None) | PlayEvent::Pause => stack_duration,
+                PlayEvent::Pause(Some(duration)) => u32::from(duration.to_256ths()),
+                PlayEvent::Notes(_, None) | PlayEvent::Pause(None) => stack_duration,
             };
             match event {
                 PlayEvent::Notes(notes, _) => {
@@ -356,7 +357,7 @@ impl State {
                     }
                     self.positions[track] = tick + duration;
                 }
-                PlayEvent::Pause => {
+                PlayEvent::Pause(_) => {
                     self.positions[track] = tick + duration;
                 }
             }
@@ -835,6 +836,24 @@ mod tests {
                 // The pause takes the stack duration (64): 128 -> 192.
                 on(Channel::Ch1, 192, 60),
                 off(Channel::Ch1, 256, 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn pause_duration_shorthand_overrides_the_stack() {
+        // `-/4.` is a dotted quarter (1/4 + 1/8 = 96 ticks), overriding the
+        // stack: the quarter note ends at 64, the pause takes it to 160,
+        // and the following note takes the stack value again.
+        let midi = compile(&parse("PLAY 0/4 -/4. 0\n").unwrap());
+        assert_eq!(
+            midi.tracks[0],
+            vec![
+                tempo(0, 600_000),
+                on(Channel::Ch1, 0, 60),
+                off(Channel::Ch1, 64, 60),
+                on(Channel::Ch1, 160, 60),
+                off(Channel::Ch1, 224, 60),
             ]
         );
     }

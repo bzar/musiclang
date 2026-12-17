@@ -12,7 +12,7 @@
 //!             | Instrument: decimal ["/" decimal] | Velocity: decimal
 //!             | other stacks: decimal
 //! play_event := pause | note ("_" note)* [duration]
-//! pause      := "-" not followed by a digit
+//! pause      := "-" not followed by a digit [duration]
 //! note       := ["-"] decimal ("#" | "b")*
 //! duration   := "/" decimal ["."]
 //! tone       := ["-"] decimal
@@ -41,7 +41,8 @@
 //! `/4` (quarter), `/8.` (dotted eighth; roadmap.md) — which overrides the
 //! Duration stack for that event when the MIL is rendered to MIDI. The
 //! shorthand hangs off the whole event: `0_2_4/2` is a chord with duration
-//! 1/2, the suffix following the `_`-joined notes.
+//! 1/2, the suffix following the `_`-joined notes. A pause may carry one
+//! too: `-/4` and `-/4.` are pauses with their own duration.
 
 use nom::{
     IResult, Parser,
@@ -244,7 +245,9 @@ fn chord_tone(input: &str) -> IResult<&str, i16> {
 
 fn play_event(input: &str) -> IResult<&str, PlayEvent> {
     alt((
-        nom::combinator::map(pause, |_| PlayEvent::Pause),
+        nom::combinator::map((pause, opt(note_duration)), |(_, duration)| {
+            PlayEvent::Pause(duration)
+        }),
         nom::combinator::map(
             (separated_list1(tag("_"), note), opt(note_duration)),
             |(notes, duration)| PlayEvent::Notes(notes, duration),
@@ -253,7 +256,7 @@ fn play_event(input: &str) -> IResult<&str, PlayEvent> {
     .parse(input)
 }
 
-/// A note event's duration shorthand: `/` + denominator + optional `.`
+/// An event's duration shorthand: `/` + denominator + optional `.`
 /// (roadmap.md). The suffix overrides the Duration stack for the event when
 /// the MIL is rendered to MIDI; the numerator is always one part.
 fn note_duration(input: &str) -> IResult<&str, NoteDuration> {
@@ -545,7 +548,7 @@ SYNC 0 1 2 3
                     }],
                     None
                 ),
-                PlayEvent::Pause,
+                PlayEvent::Pause(None),
                 PlayEvent::Notes(
                     vec![Note {
                         degree: 6,
@@ -578,7 +581,7 @@ SYNC 0 1 2 3
         let mil = parse("PLAY - 1\n").unwrap();
         assert_eq!(
             mil.statements(),
-            &[Statement::Play(vec![PlayEvent::Pause, note(1)])]
+            &[Statement::Play(vec![PlayEvent::Pause(None), note(1)])]
         );
         let mil = parse("PLAY -1\n").unwrap();
         assert_eq!(mil.statements(), &[Statement::Play(vec![note(-1)])]);
@@ -663,8 +666,37 @@ SYNC 0 1 2 3
         assert!(parse("PLAY 0/4.5\n").is_err());
         assert!(parse("PLAY 0/70000\n").is_err()); // u16 range
         assert!(parse("PLAY 0/4/8\n").is_err()); // one `/` only
-        // A pause takes the stack Duration; it has no shorthand.
-        assert!(parse("PLAY -/4\n").is_err());
+    }
+
+    #[test]
+    fn parses_pause_duration_shorthands() {
+        // A pause may carry its own duration shorthand like a note: `-/4`
+        // is a quarter-note pause, `-/4.` a dotted one (1/4 + 1/8).
+        let mil = parse("PLAY - -/4 -/4. 0/8\n").unwrap();
+        assert_eq!(
+            mil.statements(),
+            &[Statement::Play(vec![
+                PlayEvent::Pause(None),
+                PlayEvent::Pause(Some(NoteDuration::new(4, false))),
+                PlayEvent::Pause(Some(NoteDuration::new(4, true))),
+                PlayEvent::Notes(
+                    vec![Note {
+                        degree: 0,
+                        accidental: 0
+                    }],
+                    Some(NoteDuration::new(8, false)),
+                ),
+            ])]
+        );
+    }
+
+    #[test]
+    fn pause_durations_round_trip() {
+        let text = "PLAY -/4 -/8. - 0/2\n";
+        let mil = parse(text).unwrap();
+        let emitted = crate::mil::emit::emit(&mil);
+        assert_eq!(emitted, text, "emit(parse(text)) != text");
+        assert_eq!(parse(&emitted).unwrap(), mil, "parse(emit(x)) != parse(x)");
     }
 
     #[test]

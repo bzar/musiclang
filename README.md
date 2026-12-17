@@ -96,9 +96,10 @@ usage error.
   `Instrument <n>` / `Instrument <b>/<n>` (a General MIDI bank and program
   number — the primitive `--from-soundfont` extracts soundfont presets
   into; bank 128 is the GM percussion bank), and durations
-  (`len 1/4` ... fractions of a whole note). Notes and chords can also
-  carry their own duration as a `/`-suffix shorthand (`1/4`, `1_3_5/2`,
-  `3/8.`), which overrides the Duration stack for that event.
+  (`len 1/4` ... fractions of a whole note). Notes, chords and pauses can
+  also carry their own duration as a `/`-suffix shorthand (`1/4`,
+  `1_3_5/2`, `3/8.`, `-/4.`), which overrides the Duration stack for that
+  event.
 - Top-level `let` items define constants and functions as parse-time sugar
   (`let m7 a = Chord 0_3_7_10 a`). The built-in prelude
   (`src/mul/prelude.mul`, always loaded for MUL inputs) uses them for the
@@ -115,7 +116,7 @@ PUSH Chord 0_3_7            set the chord stack (semitone offsets; expands every
 PUSH Inversion 1            re-voice the chord (lowest tone up an octave per count)
 PUSH Velocity 64            set the note-on velocity of played notes (0–127, default 100)
 POP Duration                pop a stack (defaults are never popped)
-PLAY 0/4 0_2b_4 - 7        play notes/pauses; a note can carry its own /duration
+PLAY 0/4 0_2b_4 -/4. 7      play notes/pauses; a note or pause can carry its own /duration
 SYNC 0 1 2                 sync track positions to their maximum
 TRPO 2                     transpose: push Tonic/Octave re-split 2 semitones from the current pitch
 ```

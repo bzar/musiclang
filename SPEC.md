@@ -168,11 +168,11 @@ Notes can be modified by a set number of semitones using `#` and `b` after the i
 
 `-` expresses a pause of the current note duration
 
-A note (or `_` chord) can carry its own duration as a `/`-suffix shorthand — `1/4`, `1_3_5/2`, `3/8.`; see "Note durations" below.
+A note (or `_` chord, or pause) can carry its own duration as a `/`-suffix shorthand — `1/4`, `1_3_5/2`, `3/8.`; see "Note durations" below.
 
 ### Note durations
 
-A note or chord carries its own duration as a suffix: `/` plus a denominator, with an optional `.` for a dotted note. `1/4` is degree 1 with duration 1/4, `1_3_5/2` the chord `1_3_5` with duration 1/2, and `3/8.` degree 3 with a dotted eighth (1/8 + 1/16). The suffix hangs off the whole event — for a `_` chord it follows the last note — and rides into the MIL event verbatim (`PLAY 0/4 0_2_4/2 2/8.`). When the MIL is rendered to MIDI, an event's own duration overrides the Duration stack; plain notes and pauses take the stack. The numerator is always one part.
+A note, chord or pause carries its own duration as a suffix: `/` plus a denominator, with an optional `.` for a dotted note. `1/4` is degree 1 with duration 1/4, `1_3_5/2` the chord `1_3_5` with duration 1/2, and `3/8.` degree 3 with a dotted eighth (1/8 + 1/16). The suffix hangs off the whole event — for a `_` chord it follows the last note — and rides into the MIL event verbatim (`PLAY 0/4 0_2_4/2 2/8.`). A pause carries one the same way: `-/4` is a quarter-note pause and `-/4.` a dotted quarter (1/4 + 1/8). When the MIL is rendered to MIDI, an event's own duration overrides the Duration stack; plain notes and pauses without one take the stack. The numerator is always one part.
 
 The duration *block* — pushing a duration around a whole expression — is the explicit `len` head. Its fraction word is `num/den`, optionally dotted:
 

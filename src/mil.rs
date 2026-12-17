@@ -342,15 +342,16 @@ pub enum PlayEvent {
     /// One or more notes sounding together (a chord when more than one),
     /// with an optional duration shorthand of their own.
     Notes(Vec<Note>, Option<NoteDuration>),
-    /// A pause: advances the track position by the current Duration.
-    Pause,
+    /// A pause: advances the track position by the current Duration, or by
+    /// its own [`NoteDuration`] shorthand (`-/4`, `-/4.`) when present.
+    Pause(Option<NoteDuration>),
 }
 
 /// A note's own duration, written as a shorthand fraction of a whole note:
 /// a `/` and a denominator, with an optional `.` for a dotted note
-/// (roadmap.md). The shorthand hangs off a note or chord — the numerator is
-/// always one part — and overrides the Duration stack for that event when
-/// the MIL is rendered to MIDI.
+/// (roadmap.md). The shorthand hangs off a note, chord or pause — the
+/// numerator is always one part — and overrides the Duration stack for that
+/// event when the MIL is rendered to MIDI.
 ///
 /// `1/4` is a quarter note, `1/2` a half, and `1/8.` a dotted eighth
 /// (1/8 + 1/16). Unlike the Duration stack (a plain count of 256ths), the

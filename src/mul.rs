@@ -237,8 +237,10 @@ pub enum Literal {
     /// (`1/4`, `1_3_5/2`, `3/8.`; roadmap.md). The shorthand overrides the
     /// Duration stack for the event when the MIL is rendered.
     Notes(Vec<NoteTok>, Option<NoteDuration>),
-    /// `-` — a pause lasting the current Duration.
-    Pause,
+    /// `-` — a pause lasting the current Duration, or its own duration
+    /// shorthand (`-/4`, `-/4.`; roadmap.md) when present. The shorthand
+    /// overrides the Duration stack for the event when the MIL is rendered.
+    Pause(Option<NoteDuration>),
 }
 
 /// A single MUL note: a 1-based scale degree plus a net accidental.
@@ -331,7 +333,7 @@ mod tests {
     }
 
     fn pause() -> Expr {
-        Expr::Literal(Literal::Pause)
+        Expr::Literal(Literal::Pause(None))
     }
 
     fn ctx(pushes: Vec<Push>, inner: Expr) -> Expr {
