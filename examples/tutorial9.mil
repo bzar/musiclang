@@ -1,0 +1,127 @@
+PUSH Scale 0_2_4_5_7_9_11
+PUSH Tonic 5
+PUSH Octave 5
+PUSH Tempo 60
+PUSH Velocity 80
+PUSH Tonic 0
+PUSH Octave 4
+PUSH Chord 0_4_7
+ARP 0
+PLAY 0 1 2 3
+POP Inversion
+POP Chord
+POP Scale
+POP Chord
+POP Octave
+POP Tonic
+POP Velocity
+SYNC 0 1 2
+PUSH Track 1
+PUSH Instrument 0
+PUSH Duration 64
+PUSH Velocity 104
+PUSH Inversion 1
+PUSH Chord 0_4_7
+PLAY 0 0
+POP Chord
+POP Inversion
+PUSH Chord 0_4_7
+PLAY 4 4
+POP Chord
+PUSH Chord 0_3_7
+PLAY 5 5
+POP Chord
+PUSH Chord 0_4_7
+PLAY 4 -
+POP Chord
+PUSH Chord 0_4_7
+PLAY 3 3
+POP Chord
+PUSH Chord 0_3_7
+PLAY 2 2
+POP Chord
+PUSH Chord 0_3_7
+PLAY 1 1
+POP Chord
+PUSH Chord 0_4_7
+PLAY 0/2
+POP Chord
+PUSH Chord 0_4_7
+PLAY 4 4
+POP Chord
+PUSH Chord 0_4_7
+PLAY 3 3
+POP Chord
+PUSH Chord 0_3_7
+PLAY 2 2
+POP Chord
+PUSH Chord 0_3_7
+PLAY 1 -
+POP Chord
+PUSH Chord 0_4_7
+PLAY 4 4
+POP Chord
+PUSH Chord 0_4_7
+PLAY 3 3
+POP Chord
+PUSH Chord 0_3_7
+PLAY 2 2
+POP Chord
+PUSH Chord 0_3_7
+PLAY 1/2
+POP Chord
+POP Velocity
+PUSH Velocity 88
+PUSH Inversion 1
+PUSH Chord 0_4_7
+PLAY 0 0
+POP Chord
+POP Inversion
+PUSH Chord 0_4_7
+PLAY 4 4
+POP Chord
+PUSH Chord 0_3_7
+PLAY 5 5
+POP Chord
+PUSH Chord 0_4_7
+PLAY 4 -
+POP Chord
+PUSH Chord 0_4_7
+PLAY 3 3
+POP Chord
+PUSH Chord 0_3_7
+PLAY 2 2
+POP Chord
+PUSH Chord 0_3_7
+PLAY 1 1
+POP Chord
+PUSH Chord 0_4_7
+PLAY 0/2
+POP Chord
+POP Velocity
+POP Duration
+POP Instrument
+POP Track
+PUSH Track 2
+PUSH Instrument 42
+PUSH Duration 128
+PUSH Tonic 5
+PUSH Octave 3
+PUSH Velocity 72
+PLAY 0 4 3 0
+PLAY 3 0 4 0
+PLAY 4 3 0 4
+PLAY 4 3 0 4
+PLAY 0 4 3 0
+PLAY 3 0 4 0
+POP Velocity
+POP Octave
+POP Tonic
+POP Duration
+POP Instrument
+POP Track
+SYNC 0 1 2
+POP Tempo
+POP Octave
+POP Tonic
+POP Scale
